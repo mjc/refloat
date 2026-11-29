@@ -38,7 +38,9 @@ typedef enum {
 typedef struct {
     ConfigPersistState state;
     bool reading;
+    bool backup_writing;
     bool has_queued;
+    bool write_during_read;
     RefloatConfig snapshot;
     RefloatConfig io_conf;
 } ConfigPersistence;
@@ -46,6 +48,8 @@ typedef struct {
 void config_persistence_init(ConfigPersistence *cp);
 
 bool config_persistence_is_busy(const ConfigPersistence *cp);
+
+bool config_persistence_has_snapshot(const ConfigPersistence *cp);
 
 /**
  * Request persistence for @p cfg.
@@ -62,11 +66,6 @@ bool config_persistence_request(ConfigPersistence *cp, const RefloatConfig *cfg,
 bool config_persistence_begin_deferred(ConfigPersistence *cp, bool can_begin);
 
 /**
- * Transition to CONFIG_PERSIST_WRITING using the already-populated io_conf.
- */
-void config_persistence_begin_active_io(ConfigPersistence *cp);
-
-/**
  * Complete an active EEPROM write.
  */
 void config_persistence_finish(ConfigPersistence *cp, bool stored);
@@ -74,6 +73,10 @@ void config_persistence_finish(ConfigPersistence *cp, bool stored);
 bool config_persistence_begin_read(ConfigPersistence *cp);
 
 void config_persistence_finish_read(ConfigPersistence *cp);
+
+bool config_persistence_begin_backup(ConfigPersistence *cp);
+
+void config_persistence_finish_backup(ConfigPersistence *cp);
 
 /**
  * Discard pending/failed work after an explicit restore from EEPROM, or queue
