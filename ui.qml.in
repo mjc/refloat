@@ -152,6 +152,7 @@ Item {
 
         onTriggered: {
             state.pkgState = state.s_Disconnected;
+            state.pkgMode = state.m_Normal;
         }
     }
 
@@ -377,7 +378,8 @@ Item {
         function canWriteConfig() {
             if (!checkConfig()) return false;
             if (state.pkgMode !== state.m_Normal) {
-                VescIf.emitStatusMessage("Cannot write config in %1 mode".arg(state.pkgModeString), false);
+                var modeName = state.pkgModeString || "special";
+                VescIf.emitStatusMessage("Cannot write config in %1 mode".arg(modeName), false);
                 return false;
             }
             return true;
@@ -388,7 +390,7 @@ Item {
             if (state.pkgState === state.s_Running) {
                 // Firmware clears disabled and defers EEPROM persistence while running.
                 pkgConfig.updateParamBool("disabled", false);
-                VescIf.emitStatusMessage("Config applied in RAM; EEPROM write deferred until parked", true);
+                VescIf.emitStatusMessage("Config write sent; EEPROM write deferred until parked", true);
             }
         }
 
@@ -409,8 +411,9 @@ Item {
         function writeConfig() {
             if (!canWriteConfig()) return false;
 
-            syncAfterConfigWrite();
+            unsetDefault();
             vescCommands.customConfigSet(0, pkgConfig);
+            syncAfterConfigWrite();
             update();
             return true;
         }

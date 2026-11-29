@@ -23,21 +23,32 @@ void config_persistence_init(ConfigPersistence *cp) {
     memset(cp, 0, sizeof(*cp));
     cp->state = CONFIG_PERSIST_CLEAN;
     cp->reading = false;
+    cp->backup_writing = false;
     cp->has_queued = false;
+    cp->write_during_read = false;
 }
 
 bool config_persistence_is_busy(const ConfigPersistence *cp) {
-    return cp->reading || cp->state == CONFIG_PERSIST_WRITING;
+    return cp->reading || cp->backup_writing || cp->state == CONFIG_PERSIST_WRITING;
+}
+
+bool config_persistence_has_snapshot(const ConfigPersistence *cp) {
+    return cp->state == CONFIG_PERSIST_PENDING || cp->state == CONFIG_PERSIST_FAILED ||
+        cp->has_queued;
 }
 
 bool config_persistence_request(ConfigPersistence *cp, const RefloatConfig *cfg, bool can_begin) {
+    if (cp->reading) {
+        cp->write_during_read = true;
+    }
+
     if (cp->state == CONFIG_PERSIST_WRITING) {
         cp->snapshot = *cfg;
         cp->has_queued = true;
         return false;
     }
 
-    if (can_begin && !cp->reading) {
+    if (can_begin && !cp->reading && !cp->backup_writing) {
         cp->io_conf = *cfg;
         cp->state = CONFIG_PERSIST_WRITING;
         cp->has_queued = false;
@@ -51,7 +62,7 @@ bool config_persistence_request(ConfigPersistence *cp, const RefloatConfig *cfg,
 }
 
 bool config_persistence_begin_deferred(ConfigPersistence *cp, bool can_begin) {
-    if (!can_begin || cp->reading || cp->state != CONFIG_PERSIST_PENDING) {
+    if (!can_begin || cp->reading || cp->backup_writing || cp->state != CONFIG_PERSIST_PENDING) {
         return false;
     }
 
@@ -59,11 +70,6 @@ bool config_persistence_begin_deferred(ConfigPersistence *cp, bool can_begin) {
     cp->state = CONFIG_PERSIST_WRITING;
     cp->has_queued = false;
     return true;
-}
-
-void config_persistence_begin_active_io(ConfigPersistence *cp) {
-    cp->state = CONFIG_PERSIST_WRITING;
-    cp->has_queued = false;
 }
 
 void config_persistence_finish(ConfigPersistence *cp, bool stored) {
@@ -88,11 +94,26 @@ bool config_persistence_begin_read(ConfigPersistence *cp) {
     }
 
     cp->reading = true;
+    cp->write_during_read = false;
     return true;
 }
 
 void config_persistence_finish_read(ConfigPersistence *cp) {
     cp->reading = false;
+    cp->write_during_read = false;
+}
+
+bool config_persistence_begin_backup(ConfigPersistence *cp) {
+    if (config_persistence_is_busy(cp)) {
+        return false;
+    }
+
+    cp->backup_writing = true;
+    return true;
+}
+
+void config_persistence_finish_backup(ConfigPersistence *cp) {
+    cp->backup_writing = false;
 }
 
 void config_persistence_supersede(ConfigPersistence *cp, const RefloatConfig *cfg) {

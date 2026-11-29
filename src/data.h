@@ -50,6 +50,8 @@ typedef struct {
     lib_thread main_thread;
     lib_thread aux_thread;
     lib_mutex cfg_mutex;
+    uint32_t active_callbacks;
+    bool stopping;
 
     RefloatConfig float_conf;
     ConfigPersistence config_persistence;

@@ -39,6 +39,6 @@ void data_recorder_trigger(DataRecord *dr, bool engage);
 
 void data_recorder_sample(DataRecord *dr, const Data *data, time_t time);
 
-void data_recorder_request(DataRecord *dr, uint8_t *buffer, size_t len);
+void data_recorder_request(DataRecord *dr, lib_mutex cfg_mutex, uint8_t *buffer, size_t len);
 
 void data_recorder_send_experiment_plot(DataRecord *dr);

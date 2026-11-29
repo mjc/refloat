@@ -167,8 +167,7 @@ typedef enum {
     COMMAND_DATA_RECORD_DATA = 43,
 } DataRecordCommands;
 
-static void send_status(const DataRecord *dr) {
-    uint8_t buf[7];
+static int32_t build_status(const DataRecord *dr, uint8_t *buf) {
     int32_t ind = 0;
 
     buf[ind++] = 101;  // Package ID
@@ -179,12 +178,10 @@ static void send_status(const DataRecord *dr) {
     uint32_t centiseconds = (uint32_t) dr->sample_count * 100 / dr->sample_rate;
     buffer_append_uint16(buf, min(centiseconds, 65535u), &ind);
 
-    SEND_APP_DATA(buf, 7, ind);
+    return ind;
 }
 
-static void send_header(DataRecord *dr) {
-    static const int bufsize = 256;
-    uint8_t buf[bufsize];
+static int32_t build_header(DataRecord *dr, uint8_t *buf) {
     int32_t ind = 0;
 
     buf[ind++] = 101;  // Package ID
@@ -197,16 +194,14 @@ static void send_header(DataRecord *dr) {
     VISIT_REC(RT_DATA_ALL_ITEMS, ADD_ID);
 #undef ADD_ID
 
-    SEND_APP_DATA(buf, bufsize, ind);
+    return ind;
 }
 
-static void send_data(const DataRecord *dr, size_t offset) {
+static int32_t build_data(const DataRecord *dr, size_t offset, uint8_t *buf, int32_t bufsize) {
     if (!dr->enabled || circular_buffer_size(&dr->buffer) == 0) {
-        return;
+        return 0;
     }
 
-    static const int bufsize = SEND_BUF_MAX_SIZE;
-    uint8_t buf[bufsize];
     int32_t ind = 0;
 
     buf[ind++] = 101;  // Package ID
@@ -229,16 +224,19 @@ static void send_data(const DataRecord *dr, size_t offset) {
         }
     }
 
-    SEND_APP_DATA(buf, bufsize, ind);
+    return ind;
 }
 
-void data_recorder_request(DataRecord *dr, uint8_t *buffer, size_t len) {
+void data_recorder_request(DataRecord *dr, lib_mutex cfg_mutex, uint8_t *buffer, size_t len) {
+    VESC_IF->mutex_lock(cfg_mutex);
     if (!dr->enabled) {
+        VESC_IF->mutex_unlock(cfg_mutex);
         log_error("Data Record not supported.");
         return;
     }
 
     if (len < 2) {
+        VESC_IF->mutex_unlock(cfg_mutex);
         log_error("Data Record request missing data.");
         return;
     }
@@ -249,6 +247,7 @@ void data_recorder_request(DataRecord *dr, uint8_t *buffer, size_t len) {
     if (mode == 1) {  // control
         if (sub_mode > 0) {
             if (len < 3) {
+                VESC_IF->mutex_unlock(cfg_mutex);
                 log_error("Data Record request missing value, length: %u", len);
                 return;
             }
@@ -269,21 +268,39 @@ void data_recorder_request(DataRecord *dr, uint8_t *buffer, size_t len) {
             }
         }
         // sub_mode 0 is a no-op, just return the status
-        send_status(dr);
+        uint8_t status_buf[7];
+        int32_t status_ind = build_status(dr, status_buf);
+        VESC_IF->mutex_unlock(cfg_mutex);
+        SEND_APP_DATA(status_buf, 7, status_ind);
     } else if (mode == 2) {  // send
         if (sub_mode == 1) {  // header
             // pause recording; in theory a race, but the delay between sending the header
             // and getting a data request should be enough for any writing to end
             stop_recording(dr);
-            send_header(dr);
+            static const int bufsize = 256;
+            uint8_t header_buf[bufsize];
+            int32_t header_ind = build_header(dr, header_buf);
+            VESC_IF->mutex_unlock(cfg_mutex);
+            SEND_APP_DATA(header_buf, bufsize, header_ind);
         } else if (sub_mode == 2) {  // data
             if (len < 6) {
+                VESC_IF->mutex_unlock(cfg_mutex);
                 log_error("Data Record request missing offset, length: %u", len);
                 return;
             }
 
             size_t offset = buffer_get_uint32(buffer, &ind);
-            send_data(dr, offset);
+            static const int bufsize = SEND_BUF_MAX_SIZE;
+            uint8_t data_buf[bufsize];
+            int32_t data_ind = build_data(dr, offset, data_buf, bufsize);
+            VESC_IF->mutex_unlock(cfg_mutex);
+            if (data_ind > 0) {
+                SEND_APP_DATA(data_buf, bufsize, data_ind);
+            }
+        } else {
+            VESC_IF->mutex_unlock(cfg_mutex);
         }
+    } else {
+        VESC_IF->mutex_unlock(cfg_mutex);
     }
 }
