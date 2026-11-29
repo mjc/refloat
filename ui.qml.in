@@ -374,10 +374,30 @@ Item {
             }
         }
 
+        function canWriteConfig() {
+            if (!checkConfig()) return false;
+            if (state.pkgMode !== state.m_Normal) {
+                VescIf.emitStatusMessage("Cannot write config in %1 mode".arg(state.pkgModeString), false);
+                return false;
+            }
+            return true;
+        }
+
+        function syncAfterConfigWrite() {
+            unsetDefault();
+            if (state.pkgState === state.s_Running) {
+                // Firmware clears disabled and defers EEPROM persistence while running.
+                pkgConfig.updateParamBool("disabled", false);
+                VescIf.emitStatusMessage("Config applied in RAM; EEPROM write deferred until parked", true);
+            }
+        }
+
         // Called explicitly after the Write button in Refloat Cfg qml page is pressed
         function configWritten() {
+            if (!canWriteConfig()) return;
+
             disarmDueUpdate();
-            unsetDefault();
+            syncAfterConfigWrite();
             update();
         }
 
@@ -387,11 +407,12 @@ Item {
         }
 
         function writeConfig() {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return false;
 
-            unsetDefault();
+            syncAfterConfigWrite();
             vescCommands.customConfigSet(0, pkgConfig);
             update();
+            return true;
         }
 
         function isDefault() {
@@ -410,7 +431,11 @@ Item {
         }
 
         function setDisabled(disabled) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return;
+            if (disabled && state.pkgState === state.s_Running) {
+                VescIf.emitStatusMessage("Cannot disable package while running", false);
+                return;
+            }
 
             pkgConfig.updateParamBool("disabled", disabled);
             writeConfig();
@@ -523,7 +548,7 @@ Item {
         }
 
         function applyConfig(config) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return;
 
             if (!versionCompatible(config)) {
                 return;
@@ -590,7 +615,7 @@ Item {
 
         // TODO don't do this...
         function setInputTiltRemoteType(type) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return;
 
             if (pkgConfig.getParamEnum("inputtilt_remote_type", 0) != 1) {
                 pkgConfig.updateParamEnum("inputtilt_remote_type", 1);
@@ -5030,6 +5055,7 @@ Item {
                         Button {
                             Layout.alignment: Qt.AlignHCenter
 
+                            enabled: state.pkgMode === state.m_Normal && state.pkgState !== state.s_Running
                             text: state.pkgState === state.s_Disabled ? "Enable Refloat" : "Disable Refloat"
 
                             onClicked: {
