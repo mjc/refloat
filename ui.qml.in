@@ -342,7 +342,16 @@ Item {
             return reference() || pkgConfig;
         }
 
-        function configWritten() {
+        function canWriteConfig() {
+            if (!checkConfig()) return false;
+            if (state.pkgMode !== state.m_Normal) {
+                VescIf.emitStatusMessage("Cannot write config in %1 mode".arg(state.pkgModeString), false);
+                return false;
+            }
+            return true;
+        }
+
+        function syncAfterConfigWrite() {
             unsetDefault();
             // VESC Tool versions tracking unwritten changes would count the
             // flag as one, its reference holds the config as it was written
@@ -350,6 +359,19 @@ Item {
             if (ref) {
                 ref.updateParamBool("meta.is_default", false);
             }
+            if (state.pkgState === state.s_Running) {
+                // Firmware clears disabled and defers EEPROM persistence while running.
+                pkgConfig.updateParamBool("disabled", false);
+                if (ref) {
+                    ref.updateParamBool("disabled", false);
+                }
+                VescIf.emitStatusMessage("Config applied in RAM; EEPROM write deferred until parked", true);
+            }
+        }
+
+        function configWritten() {
+            if (!checkConfig()) return;
+            syncAfterConfigWrite();
             update();
         }
 
@@ -369,7 +391,7 @@ Item {
         // Writes the board's config with the changes, unwritten changes made
         // elsewhere stay unwritten where VESC Tool tracks them
         function writeConfig(changes) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return false;
 
             changes = changes || {};
             var ref = reference();
@@ -394,6 +416,7 @@ Item {
             for (let [name, param] of unwritten) {
                 pkgConfig.updateParamFromOther(name, param, null);
             }
+            return true;
         }
 
         function isDefault() {
@@ -412,6 +435,12 @@ Item {
         }
 
         function setDisabled(disabled) {
+            if (!canWriteConfig()) return;
+            if (disabled && state.pkgState === state.s_Running) {
+                VescIf.emitStatusMessage("Cannot disable package while running", false);
+                return;
+            }
+
             writeConfig({"disabled": disabled});
         }
 
@@ -523,7 +552,7 @@ Item {
         }
 
         function applyConfig(config) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return;
 
             if (!versionCompatible(config)) {
                 return;
@@ -4975,6 +5004,7 @@ Item {
                         Button {
                             Layout.alignment: Qt.AlignHCenter
 
+                            enabled: state.pkgMode === state.m_Normal && state.pkgState !== state.s_Running
                             text: state.pkgState === state.s_Disabled ? "Enable Refloat" : "Disable Refloat"
 
                             onClicked: {
