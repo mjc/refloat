@@ -23,6 +23,7 @@
 #include "booster.h"
 #include "brake_tilt.h"
 #include "charging.h"
+#include "config_persistence.h"
 #include "data_record.h"
 #include "filters/ema.h"
 #include "footpad_sensor.h"
@@ -48,8 +49,10 @@
 typedef struct {
     lib_thread main_thread;
     lib_thread aux_thread;
+    lib_mutex cfg_mutex;
 
     RefloatConfig float_conf;
+    ConfigPersistence config_persistence;
 
     // Firmware version, passed in from Lisp
     int fw_version_major, fw_version_minor, fw_version_beta;
