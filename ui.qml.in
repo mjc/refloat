@@ -151,7 +151,6 @@ Item {
 
         onTriggered: {
             state.pkgState = state.s_Disconnected;
-            state.pkgMode = state.m_Normal;
         }
     }
 
@@ -345,6 +344,10 @@ Item {
 
         function canWriteConfig() {
             if (!checkConfig()) return false;
+            if (state.pkgState === state.s_Disconnected) {
+                VescIf.emitStatusMessage("Cannot write config while disconnected", false);
+                return false;
+            }
             if (state.pkgMode !== state.m_Normal) {
                 var modeName = state.pkgModeString || "special";
                 VescIf.emitStatusMessage("Cannot write config in %1 mode".arg(modeName), false);
@@ -554,13 +557,13 @@ Item {
         }
 
         function applyConfig(config) {
-            if (!canWriteConfig()) return;
+            if (!canWriteConfig()) return false;
 
             if (!versionCompatible(config)) {
-                return;
+                return false;
             }
 
-            writeConfig(config.settings);
+            return writeConfig(config.settings);
         }
 
         function clampParam(name, value) {
@@ -6219,9 +6222,10 @@ Item {
         }
 
         onApplied: {
-            packageConfig.applyConfig(config);
-            close();
-            tuneArchiveDialog.close();
+            if (packageConfig.applyConfig(config)) {
+                close();
+                tuneArchiveDialog.close();
+            }
         }
 
         // "Keep Defaults" — uses RejectRole for middle position on Android
