@@ -772,6 +772,22 @@ static bool config_can_persist_now(const Data *d, time_t now) {
     return false;
 }
 
+static volatile bool g_stopping = false;
+static volatile uint32_t g_inflight_entries = 0;
+
+static bool host_callback_begin(void) {
+    __atomic_add_fetch(&g_inflight_entries, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&g_stopping, __ATOMIC_ACQUIRE)) {
+        __atomic_sub_fetch(&g_inflight_entries, 1, __ATOMIC_ACQ_REL);
+        return false;
+    }
+    return true;
+}
+
+static void host_callback_end(void) {
+    __atomic_sub_fetch(&g_inflight_entries, 1, __ATOMIC_ACQ_REL);
+}
+
 static bool callback_enter(Data *d) {
     if (!d || !d->cfg_mutex) {
         return false;
@@ -820,9 +836,13 @@ static void finish_config_persistence(Data *d, bool stored) {
 
 static void imu_ref_callback(float *acc, float *gyro, float *mag, float dt) {
     unused(mag);
+    if (!host_callback_begin()) {
+        return;
+    }
     Data *d = (Data *) ARG;
 
     if (!callback_enter(d)) {
+        host_callback_end();
         return;
     }
 
@@ -858,6 +878,7 @@ static void imu_ref_callback(float *acc, float *gyro, float *mag, float dt) {
     data_recorder_sample(&d->data_record, d, time);
 
     callback_leave_locked(d);
+    host_callback_end();
 }
 
 static void refloat_thd(void *arg) {
@@ -1517,15 +1538,20 @@ static void send_realtime_data(Data *d) {
         buffer_append_float32_auto(buffer, d->motor.dir_current, &ind);
     }
     buffer_append_float32_auto(buffer, d->remote.input, &ind);
-    callback_leave_locked(d);
+    VESC_IF->mutex_unlock(d->cfg_mutex);
 
     SEND_APP_DATA(buffer, bufsize, ind);
+    callback_leave(d);
 }
 
 static void cmd_send_all_data(Data *d, unsigned char mode) {
     static const int bufsize = 60;
     uint8_t buffer[bufsize];
     int32_t ind = 0;
+
+    if (!callback_enter(d)) {
+        return;
+    }
 
     buffer[ind++] = 101;  // Package ID
     buffer[ind++] = COMMAND_GET_ALLDATA;
@@ -1535,9 +1561,6 @@ static void cmd_send_all_data(Data *d, unsigned char mode) {
         buffer[ind++] = 69;
         buffer[ind++] = fault;
     } else {
-        if (!callback_enter(d)) {
-            return;
-        }
         buffer[ind++] = mode;
 
         // RT Data
@@ -1608,10 +1631,11 @@ static void cmd_send_all_data(Data *d, unsigned char mode) {
             buffer_append_float16(buffer, d->charging.voltage, 10, &ind);
             // ind = 59
         }
-        callback_leave_locked(d);
     }
+    VESC_IF->mutex_unlock(d->cfg_mutex);
 
     SEND_APP_DATA(buffer, bufsize, ind);
+    callback_leave(d);
 }
 
 static void split(unsigned char byte, int *h1, int *h2) {
@@ -1631,8 +1655,9 @@ static void cmd_lock(Data *d, unsigned char *cfg) {
     if (!callback_enter(d)) {
         return;
     }
-    if (d->state.state == STATE_RUNNING || d->state.mode != MODE_NORMAL ||
-        config_persistence_is_busy(&d->config_persistence)) {
+    if (d->state.state == STATE_RUNNING ||
+        (d->state.state == STATE_READY && !isnan(d->remote.move_speed)) ||
+        d->state.mode != MODE_NORMAL || config_persistence_is_busy(&d->config_persistence)) {
         callback_leave_locked(d);
         return;
     }
@@ -1654,6 +1679,7 @@ static void cmd_lock(Data *d, unsigned char *cfg) {
         bool read_ok = read_cfg_struct_from_eeprom(&d->config_persistence.io_conf, false);
         VESC_IF->mutex_lock(d->cfg_mutex);
         if (!read_ok || d->stopping || d->state.state == STATE_RUNNING ||
+            (d->state.state == STATE_READY && !isnan(d->remote.move_speed)) ||
             d->state.mode != MODE_NORMAL) {
             config_persistence_finish_read(&d->config_persistence);
             callback_leave_locked(d);
@@ -1722,9 +1748,6 @@ static void cmd_handtest(Data *d, unsigned char *cfg) {
         configure_locked(d);
     } else {
         need_read = config_persistence_begin_read(&d->config_persistence);
-        if (!need_read) {
-            d->state.mode = MODE_NORMAL;
-        }
     }
 
     if (!need_read) {
@@ -1735,13 +1758,16 @@ static void cmd_handtest(Data *d, unsigned char *cfg) {
     VESC_IF->mutex_unlock(d->cfg_mutex);
     bool read_ok = read_cfg_struct_from_eeprom(&d->config_persistence.io_conf, false);
     VESC_IF->mutex_lock(d->cfg_mutex);
-    if (read_ok && !d->stopping && d->state.mode == MODE_HANDTEST) {
+    if (read_ok && !d->stopping && d->state.mode == MODE_HANDTEST &&
+        d->state.state == STATE_READY) {
         d->state.mode = MODE_NORMAL;
-        if (d->state.state == STATE_READY && !d->config_persistence.write_during_read) {
+        if (!d->config_persistence.write_during_read) {
             d->float_conf = d->config_persistence.io_conf;
             config_persistence_supersede(&d->config_persistence, &d->float_conf);
-            configure_locked(d);
+        } else {
+            d->float_conf = d->config_persistence.snapshot;
         }
+        configure_locked(d);
     }
     config_persistence_finish_read(&d->config_persistence);
     VESC_IF->mutex_unlock(d->cfg_mutex);
@@ -2248,8 +2274,10 @@ static void flywheel_stop_finish_read(Data *d) {
         if (!d->config_persistence.write_during_read) {
             d->float_conf = d->config_persistence.io_conf;
             config_persistence_supersede(&d->config_persistence, &d->float_conf);
-            configure_locked(d);
+        } else {
+            d->float_conf = d->config_persistence.snapshot;
         }
+        configure_locked(d);
     }
     config_persistence_finish_read(&d->config_persistence);
     VESC_IF->mutex_unlock(d->cfg_mutex);
@@ -2259,10 +2287,14 @@ static void flywheel_stop_finish_read(Data *d) {
     }
 }
 
-static void cmd_realtime_data_internal_ids() {
+static void cmd_realtime_data_internal_ids(Data *d) {
     static const int bufsize = 2 + 2 + ITEMS_IDS_SIZE(RT_DATA_ALL_ITEMS);
     uint8_t buffer[bufsize];
     int32_t ind = 0;
+
+    if (!callback_enter(d)) {
+        return;
+    }
 
     buffer[ind++] = 101;  // Package ID
     buffer[ind++] = COMMAND_REALTIME_DATA_INTERNAL_IDS;
@@ -2283,8 +2315,10 @@ static void cmd_realtime_data_internal_ids() {
     buffer[ind++] = ITEMS_COUNT(RT_DATA_RUNTIME_ITEMS);
     VISIT(RT_DATA_RUNTIME_ITEMS, ADD_ID);
 #undef ADD_ID
+    VESC_IF->mutex_unlock(d->cfg_mutex);
 
     SEND_APP_DATA(buffer, bufsize, ind);
+    callback_leave(d);
 }
 
 static uint8_t encode_extra_flags(const DataRecord *dr) {
@@ -2824,8 +2858,7 @@ static void cmd_cfg_save(Data *d) {
 }
 
 // Handler for incoming app commands
-static void on_command_received(unsigned char *buffer, unsigned int len) {
-    Data *d = (Data *) ARG;
+static void on_command_received_dispatch(Data *d, unsigned char *buffer, unsigned int len) {
     if (len < 2) {
         log_error("Received command data too short: %u bytes.", len);
         return;
@@ -3024,7 +3057,7 @@ static void on_command_received(unsigned char *buffer, unsigned int len) {
         return;
     }
     case COMMAND_REALTIME_DATA_INTERNAL_IDS: {
-        cmd_realtime_data_internal_ids();
+        cmd_realtime_data_internal_ids(d);
         return;
     }
     case COMMAND_REALTIME_DATA: {
@@ -3072,8 +3105,22 @@ static void on_command_received(unsigned char *buffer, unsigned int len) {
     }
 }
 
+static void on_command_received(unsigned char *buffer, unsigned int len) {
+    if (!host_callback_begin()) {
+        return;
+    }
+    Data *d = (Data *) ARG;
+    if (d) {
+        on_command_received_dispatch(d, buffer, len);
+    }
+    host_callback_end();
+}
+
 // Called from Lisp on init to pass in the version info of the firmware
 static lbm_value ext_set_fw_version(lbm_value *args, lbm_uint argn) {
+    if (!host_callback_begin()) {
+        return VESC_IF->lbm_enc_sym_nil;
+    }
     Data *d = (Data *) ARG;
     if (argn > 2 && callback_enter(d)) {
         d->fw_version_major = VESC_IF->lbm_dec_as_i32(args[0]);
@@ -3081,7 +3128,9 @@ static lbm_value ext_set_fw_version(lbm_value *args, lbm_uint argn) {
         d->fw_version_beta = VESC_IF->lbm_dec_as_i32(args[2]);
         callback_leave_locked(d);
     }
-    return VESC_IF->lbm_enc_sym_true;
+    lbm_value res = VESC_IF->lbm_enc_sym_true;
+    host_callback_end();
+    return res;
 }
 
 // Called from Lisp to pass in values from the bms. Stores BMS values if
@@ -3089,10 +3138,15 @@ static lbm_value ext_set_fw_version(lbm_value *args, lbm_uint argn) {
 //
 // Always returns whether BMS integration is enabled.
 static lbm_value ext_bms(lbm_value *args, lbm_uint argn) {
+    if (!host_callback_begin()) {
+        return VESC_IF->lbm_enc_sym_nil;
+    }
     Data *d = (Data *) ARG;
 
     if (!callback_enter(d)) {
-        return VESC_IF->lbm_enc_sym_nil;
+        lbm_value res = VESC_IF->lbm_enc_sym_nil;
+        host_callback_end();
+        return res;
     }
     bool bms_enabled = d->float_conf.bms.enabled;
     if (argn > 5 && bms_enabled) {
@@ -3106,11 +3160,13 @@ static lbm_value ext_bms(lbm_value *args, lbm_uint argn) {
     }
     callback_leave_locked(d);
 
-    return bms_enabled ? VESC_IF->lbm_enc_sym_true : VESC_IF->lbm_enc_sym_nil;
+    lbm_value res = bms_enabled ? VESC_IF->lbm_enc_sym_true : VESC_IF->lbm_enc_sym_nil;
+    host_callback_end();
+    return res;
 }
 
 // Used to send the current or default configuration to VESC Tool.
-static int get_cfg(uint8_t *buffer, bool is_default) {
+static int get_cfg_inner(uint8_t *buffer, bool is_default) {
     Data *d = (Data *) ARG;
 
     if (is_default) {
@@ -3133,8 +3189,17 @@ static int get_cfg(uint8_t *buffer, bool is_default) {
     return res;
 }
 
+static int get_cfg(uint8_t *buffer, bool is_default) {
+    if (!host_callback_begin()) {
+        return 0;
+    }
+    int res = get_cfg_inner(buffer, is_default);
+    host_callback_end();
+    return res;
+}
+
 // Used to set and write configuration from VESC Tool.
-static bool set_cfg(uint8_t *buffer) {
+static bool set_cfg_inner(uint8_t *buffer) {
     Data *d = (Data *) ARG;
 
     RefloatConfig *candidate = VESC_IF->malloc(sizeof(RefloatConfig));
@@ -3159,8 +3224,9 @@ static bool set_cfg(uint8_t *buffer) {
     }
     // don't let users use the Refloat Cfg "write" button in special modes
     if (d->state.mode != MODE_NORMAL) {
-        callback_leave_locked(d);
+        VESC_IF->mutex_unlock(d->cfg_mutex);
         VESC_IF->free(candidate);
+        callback_leave(d);
         return false;
     }
 
@@ -3169,7 +3235,14 @@ static bool set_cfg(uint8_t *buffer) {
         candidate->disabled = false;
     }
 
-    bool can_persist = config_can_persist_now(d, vesc_system_time_ticks());
+    time_t now = vesc_system_time_ticks();
+    bool can_persist = config_can_persist_now(d, now);
+    if (d->state.state == STATE_READY && candidate->disabled && !isnan(d->remote.move_speed)) {
+        // Stop remote movement cleanly and keep EEPROM deferred for 1.0 s after transition.
+        d->remote.move_speed = NAN;
+        d->remote.move_pid_i = 0.0f;
+        d->time.disengage_timer = now;
+    }
     d->float_conf = *candidate;
     configure_locked(d);
     should_write = config_persistence_request(&d->config_persistence, candidate, can_persist);
@@ -3193,6 +3266,15 @@ static bool set_cfg(uint8_t *buffer) {
     return true;
 }
 
+static bool set_cfg(uint8_t *buffer) {
+    if (!host_callback_begin()) {
+        return false;
+    }
+    bool ok = set_cfg_inner(buffer);
+    host_callback_end();
+    return ok;
+}
+
 static int get_cfg_xml(uint8_t **buffer) {
     // Note: As the address of data_refloatconfig_ is not known
     // at compile time it will be relative to where it is in the
@@ -3202,15 +3284,15 @@ static int get_cfg_xml(uint8_t **buffer) {
     return DATA_REFLOATCONFIG__SIZE;
 }
 
-// Called when code is stopped
-static void stop(void *arg) {
+static void stop_impl(void *arg, bool wait_drain) {
     Data *d = (Data *) arg;
-    if (!d) {
-        return;
-    }
+    __atomic_store_n(&g_stopping, true, __ATOMIC_RELEASE);
     VESC_IF->imu_set_read_callback(NULL);
     VESC_IF->set_app_data_handler(NULL);
     VESC_IF->conf_custom_clear_configs();
+    if (!d) {
+        return;
+    }
     if (d->cfg_mutex) {
         VESC_IF->mutex_lock(d->cfg_mutex);
         d->stopping = true;
@@ -3222,11 +3304,11 @@ static void stop(void *arg) {
     if (d->main_thread) {
         VESC_IF->request_terminate(d->main_thread);
     }
-    bool still_busy = false;
-    if (d->cfg_mutex) {
+    bool still_busy = !wait_drain;
+    if (wait_drain && d->cfg_mutex) {
         for (int i = 0; i < 10000; ++i) {
             VESC_IF->mutex_lock(d->cfg_mutex);
-            still_busy =
+            still_busy = __atomic_load_n(&g_inflight_entries, __ATOMIC_ACQUIRE) > 0 ||
                 d->active_callbacks > 0 || config_persistence_is_busy(&d->config_persistence);
             VESC_IF->mutex_unlock(d->cfg_mutex);
             if (!still_busy) {
@@ -3237,7 +3319,9 @@ static void stop(void *arg) {
     }
     log_msg("Terminating.");
     if (still_busy) {
-        log_error("Timed out waiting for in-flight config I/O during stop; retaining state.");
+        if (wait_drain) {
+            log_error("Timed out waiting for in-flight config I/O during stop; retaining state.");
+        }
         return;
     }
     motor_data_destroy(&d->motor);
@@ -3248,9 +3332,17 @@ static void stop(void *arg) {
     VESC_IF->free(d);
 }
 
+// Called when code is stopped
+static void stop(void *arg) {
+    stop_impl(arg, true);
+}
+
 INIT_FUN(lib_info *info) {
     INIT_START
     log_msg("Initializing " PACKAGE_NAME " " PACKAGE_VERSION " (%x)", GIT_HASH);
+
+    __atomic_store_n(&g_stopping, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_inflight_entries, 0, __ATOMIC_RELEASE);
 
     Data *d = VESC_IF->malloc(sizeof(Data));
     if (!d) {
@@ -3312,5 +3404,5 @@ INIT_FUN(lib_info *info) {
 }
 
 void fatal_error_terminate() {
-    stop(ARG);
+    stop_impl(ARG, false);
 }
