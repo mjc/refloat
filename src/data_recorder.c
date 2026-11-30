@@ -167,7 +167,8 @@ typedef enum {
     COMMAND_DATA_RECORD_DATA = 43,
 } DataRecordCommands;
 
-static int32_t build_status(const DataRecord *dr, uint8_t *buf) {
+static void send_status(const DataRecord *dr) {
+    uint8_t buf[7];
     int32_t ind = 0;
 
     buf[ind++] = 101;  // Package ID
@@ -178,10 +179,12 @@ static int32_t build_status(const DataRecord *dr, uint8_t *buf) {
     uint32_t centiseconds = (uint32_t) dr->sample_count * 100 / dr->sample_rate;
     buffer_append_uint16(buf, min(centiseconds, 65535u), &ind);
 
-    return ind;
+    SEND_APP_DATA(buf, 7, ind);
 }
 
-static int32_t build_header(DataRecord *dr, uint8_t *buf) {
+static void send_header(DataRecord *dr) {
+    static const int bufsize = 256;
+    uint8_t buf[bufsize];
     int32_t ind = 0;
 
     buf[ind++] = 101;  // Package ID
@@ -194,14 +197,16 @@ static int32_t build_header(DataRecord *dr, uint8_t *buf) {
     VISIT_REC(RT_DATA_ALL_ITEMS, ADD_ID);
 #undef ADD_ID
 
-    return ind;
+    SEND_APP_DATA(buf, bufsize, ind);
 }
 
-static int32_t build_data(const DataRecord *dr, size_t offset, uint8_t *buf, int32_t bufsize) {
+static void send_data(const DataRecord *dr, size_t offset) {
     if (!dr->enabled || circular_buffer_size(&dr->buffer) == 0) {
-        return 0;
+        return;
     }
 
+    static const int bufsize = SEND_BUF_MAX_SIZE;
+    uint8_t buf[bufsize];
     int32_t ind = 0;
 
     buf[ind++] = 101;  // Package ID
@@ -224,24 +229,18 @@ static int32_t build_data(const DataRecord *dr, size_t offset, uint8_t *buf, int
         }
     }
 
-    return ind;
+    SEND_APP_DATA(buf, bufsize, ind);
 }
 
-DataRecorderError data_recorder_request_locked(
-    DataRecord *dr, uint8_t *buffer, size_t len, DataRecorderReply *reply
-) {
-    reply->len = 0;
-    reply->max_len = 0;
-    reply->error = DATA_RECORDER_ERR_NONE;
-
+void data_recorder_request(DataRecord *dr, uint8_t *buffer, size_t len) {
     if (!dr->enabled) {
-        reply->error = DATA_RECORDER_ERR_UNSUPPORTED;
-        return reply->error;
+        log_error("Data Record not supported.");
+        return;
     }
 
     if (len < 2) {
-        reply->error = DATA_RECORDER_ERR_MISSING_DATA;
-        return reply->error;
+        log_error("Data Record request missing data.");
+        return;
     }
 
     int32_t ind = 0;
@@ -250,8 +249,8 @@ DataRecorderError data_recorder_request_locked(
     if (mode == 1) {  // control
         if (sub_mode > 0) {
             if (len < 3) {
-                reply->error = DATA_RECORDER_ERR_MISSING_VALUE;
-                return reply->error;
+                log_error("Data Record request missing value, length: %u", len);
+                return;
             }
             uint8_t value = buffer[ind++];
             if (sub_mode == 1) {  // start/stop recording
@@ -270,52 +269,21 @@ DataRecorderError data_recorder_request_locked(
             }
         }
         // sub_mode 0 is a no-op, just return the status
-        reply->max_len = 7;
-        reply->len = build_status(dr, reply->buf);
+        send_status(dr);
     } else if (mode == 2) {  // send
         if (sub_mode == 1) {  // header
             // pause recording; in theory a race, but the delay between sending the header
             // and getting a data request should be enough for any writing to end
             stop_recording(dr);
-            reply->max_len = 256;
-            reply->len = build_header(dr, reply->buf);
+            send_header(dr);
         } else if (sub_mode == 2) {  // data
             if (len < 6) {
-                reply->error = DATA_RECORDER_ERR_MISSING_OFFSET;
-                return reply->error;
+                log_error("Data Record request missing offset, length: %u", len);
+                return;
             }
 
             size_t offset = buffer_get_uint32(buffer, &ind);
-            reply->max_len = SEND_BUF_MAX_SIZE;
-            reply->len = build_data(dr, offset, reply->buf, SEND_BUF_MAX_SIZE);
+            send_data(dr, offset);
         }
     }
-
-    return reply->error;
-}
-
-void data_recorder_send_reply(DataRecorderReply *reply, size_t request_len) {
-    switch (reply->error) {
-    case DATA_RECORDER_ERR_UNSUPPORTED:
-        log_error("Data Record not supported.");
-        return;
-    case DATA_RECORDER_ERR_MISSING_DATA:
-        log_error("Data Record request missing data.");
-        return;
-    case DATA_RECORDER_ERR_MISSING_VALUE:
-        log_error("Data Record request missing value, length: %u", request_len);
-        return;
-    case DATA_RECORDER_ERR_MISSING_OFFSET:
-        log_error("Data Record request missing offset, length: %u", request_len);
-        return;
-    case DATA_RECORDER_ERR_NONE:
-        break;
-    }
-
-    if (reply->len <= 0) {
-        return;
-    }
-
-    int32_t send_ind = reply->len > reply->max_len ? SEND_BUF_MAX_SIZE + 1 : reply->len;
-    SEND_APP_DATA(reply->buf, SEND_BUF_MAX_SIZE, send_ind);
 }

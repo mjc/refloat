@@ -20,72 +20,51 @@
 #include "conf/datatypes.h"
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum {
     CONFIG_PERSIST_CLEAN = 0,
     CONFIG_PERSIST_PENDING,
-    CONFIG_PERSIST_WRITING,
     CONFIG_PERSIST_FAILED,
 } ConfigPersistState;
+
+typedef enum {
+    CONFIG_IO_IDLE = 0,
+    CONFIG_IO_READING,
+    CONFIG_IO_WRITING,
+} ConfigIoState;
 
 /**
  * Latest-value-wins EEPROM persistence state machine.
  *
- * All transitions run under Data::cfg_mutex, while the slow EEPROM read/write
- * calls execute outside the lock using io_conf, which is exclusively owned by
- * whichever thread holds reading == true or state == CONFIG_PERSIST_WRITING.
+ * All transitions run under Data::cfg_mutex, while refloat_thd owns EEPROM
+ * writes, aux_thd owns odometer backups, and cmd_cfg_restore owns EEPROM reads.
  */
 typedef struct {
     ConfigPersistState state;
-    bool reading;
-    bool backup_writing;
-    bool has_queued;
-    bool write_during_read;
-    RefloatConfig snapshot;
-    RefloatConfig io_conf;
+    ConfigIoState io_state;
+    uint8_t generation;
+    RefloatConfig saved_conf;
 } ConfigPersistence;
 
-void config_persistence_init(ConfigPersistence *cp);
+void config_persistence_init(ConfigPersistence *cp, const RefloatConfig *boot_conf);
 
 bool config_persistence_is_busy(const ConfigPersistence *cp);
 
-bool config_persistence_has_snapshot(const ConfigPersistence *cp);
+bool config_persistence_is_write_busy(const ConfigPersistence *cp);
 
-/**
- * Request persistence for @p cfg.
- *
- * Returns true if the caller may immediately write io_conf to EEPROM outside
- * the lock. Otherwise retains @p cfg as pending (or queues it behind an active
- * write) and returns false.
- */
-bool config_persistence_request(ConfigPersistence *cp, const RefloatConfig *cfg, bool can_begin);
+void config_persistence_queue(ConfigPersistence *cp, const RefloatConfig *cfg);
 
-/**
- * Claim a pending deferred write for execution outside the lock.
- */
-bool config_persistence_begin_deferred(ConfigPersistence *cp, bool can_begin);
+bool config_persistence_begin_write(ConfigPersistence *cp, bool can_begin, uint8_t *gen_out);
 
-/**
- * Complete an active EEPROM write.
- */
-void config_persistence_finish(ConfigPersistence *cp, bool stored);
+void config_persistence_finish_write(ConfigPersistence *cp, uint8_t gen, bool stored);
 
-bool config_persistence_begin_read(ConfigPersistence *cp);
+bool config_persistence_begin_io(ConfigPersistence *cp, ConfigIoState mode, uint8_t *gen_out);
 
-void config_persistence_finish_read(ConfigPersistence *cp);
+bool config_persistence_finish_read(
+    ConfigPersistence *cp, uint8_t gen, bool read_ok, const RefloatConfig *cfg
+);
 
-bool config_persistence_begin_backup(ConfigPersistence *cp);
+void config_persistence_finish_io(ConfigPersistence *cp);
 
-void config_persistence_finish_backup(ConfigPersistence *cp);
-
-/**
- * Discard pending/failed work after an explicit restore from EEPROM, or queue
- * @p cfg behind an in-flight write.
- */
-void config_persistence_supersede(ConfigPersistence *cp, const RefloatConfig *cfg);
-
-/**
- * Re-queue a failed write once the board enters another ride so it retries
- * after the next safe park instead of thrashing EEPROM every control tick.
- */
 void config_persistence_retry_failed(ConfigPersistence *cp);

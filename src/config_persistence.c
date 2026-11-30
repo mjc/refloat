@@ -17,113 +17,72 @@
 
 #include "config_persistence.h"
 
-#include <string.h>
-
-void config_persistence_init(ConfigPersistence *cp) {
-    memset(cp, 0, sizeof(*cp));
+void config_persistence_init(ConfigPersistence *cp, const RefloatConfig *boot_conf) {
     cp->state = CONFIG_PERSIST_CLEAN;
-    cp->reading = false;
-    cp->backup_writing = false;
-    cp->has_queued = false;
-    cp->write_during_read = false;
+    cp->io_state = CONFIG_IO_IDLE;
+    cp->generation = 0;
+    cp->saved_conf = *boot_conf;
 }
 
 bool config_persistence_is_busy(const ConfigPersistence *cp) {
-    return cp->reading || cp->backup_writing || cp->state == CONFIG_PERSIST_WRITING;
+    return cp->io_state != CONFIG_IO_IDLE;
 }
 
-bool config_persistence_has_snapshot(const ConfigPersistence *cp) {
-    return cp->state == CONFIG_PERSIST_PENDING || cp->state == CONFIG_PERSIST_FAILED ||
-        cp->has_queued;
+bool config_persistence_is_write_busy(const ConfigPersistence *cp) {
+    return cp->io_state == CONFIG_IO_WRITING;
 }
 
-bool config_persistence_request(ConfigPersistence *cp, const RefloatConfig *cfg, bool can_begin) {
-    if (cp->reading) {
-        cp->write_during_read = true;
-    }
+void config_persistence_queue(ConfigPersistence *cp, const RefloatConfig *cfg) {
+    cp->saved_conf = *cfg;
+    cp->state = CONFIG_PERSIST_PENDING;
+    ++cp->generation;
+}
 
-    if (cp->state == CONFIG_PERSIST_WRITING) {
-        cp->snapshot = *cfg;
-        cp->has_queued = true;
+bool config_persistence_begin_write(ConfigPersistence *cp, bool can_begin, uint8_t *gen_out) {
+    if (!can_begin || cp->io_state != CONFIG_IO_IDLE || cp->state != CONFIG_PERSIST_PENDING) {
         return false;
     }
 
-    if (can_begin && !cp->reading && !cp->backup_writing) {
-        cp->io_conf = *cfg;
-        cp->state = CONFIG_PERSIST_WRITING;
-        cp->has_queued = false;
-        return true;
+    cp->io_state = CONFIG_IO_WRITING;
+    *gen_out = cp->generation;
+    return true;
+}
+
+void config_persistence_finish_write(ConfigPersistence *cp, uint8_t gen, bool stored) {
+    cp->io_state = CONFIG_IO_IDLE;
+    if (cp->generation != gen) {
+        cp->state = CONFIG_PERSIST_PENDING;
+    } else {
+        cp->state = stored ? CONFIG_PERSIST_CLEAN : CONFIG_PERSIST_FAILED;
+    }
+}
+
+bool config_persistence_begin_io(ConfigPersistence *cp, ConfigIoState mode, uint8_t *gen_out) {
+    if (cp->io_state != CONFIG_IO_IDLE) {
+        return false;
     }
 
-    cp->snapshot = *cfg;
-    cp->state = CONFIG_PERSIST_PENDING;
-    cp->has_queued = false;
+    cp->io_state = mode;
+    if (gen_out) {
+        *gen_out = cp->generation;
+    }
+    return true;
+}
+
+bool config_persistence_finish_read(
+    ConfigPersistence *cp, uint8_t gen, bool read_ok, const RefloatConfig *cfg
+) {
+    cp->io_state = CONFIG_IO_IDLE;
+    if (read_ok && cp->generation == gen) {
+        cp->saved_conf = *cfg;
+        cp->state = CONFIG_PERSIST_CLEAN;
+        return true;
+    }
     return false;
 }
 
-bool config_persistence_begin_deferred(ConfigPersistence *cp, bool can_begin) {
-    if (!can_begin || cp->reading || cp->backup_writing || cp->state != CONFIG_PERSIST_PENDING) {
-        return false;
-    }
-
-    cp->io_conf = cp->snapshot;
-    cp->state = CONFIG_PERSIST_WRITING;
-    cp->has_queued = false;
-    return true;
-}
-
-void config_persistence_finish(ConfigPersistence *cp, bool stored) {
-    if (cp->state != CONFIG_PERSIST_WRITING) {
-        return;
-    }
-
-    if (cp->has_queued) {
-        cp->state = CONFIG_PERSIST_PENDING;
-        cp->has_queued = false;
-    } else if (stored) {
-        cp->state = CONFIG_PERSIST_CLEAN;
-    } else {
-        cp->snapshot = cp->io_conf;
-        cp->state = CONFIG_PERSIST_FAILED;
-    }
-}
-
-bool config_persistence_begin_read(ConfigPersistence *cp) {
-    if (config_persistence_is_busy(cp)) {
-        return false;
-    }
-
-    cp->reading = true;
-    cp->write_during_read = false;
-    return true;
-}
-
-void config_persistence_finish_read(ConfigPersistence *cp) {
-    cp->reading = false;
-    cp->write_during_read = false;
-}
-
-bool config_persistence_begin_backup(ConfigPersistence *cp) {
-    if (config_persistence_is_busy(cp)) {
-        return false;
-    }
-
-    cp->backup_writing = true;
-    return true;
-}
-
-void config_persistence_finish_backup(ConfigPersistence *cp) {
-    cp->backup_writing = false;
-}
-
-void config_persistence_supersede(ConfigPersistence *cp, const RefloatConfig *cfg) {
-    if (cp->state == CONFIG_PERSIST_WRITING) {
-        cp->snapshot = *cfg;
-        cp->has_queued = true;
-    } else {
-        cp->state = CONFIG_PERSIST_CLEAN;
-        cp->has_queued = false;
-    }
+void config_persistence_finish_io(ConfigPersistence *cp) {
+    cp->io_state = CONFIG_IO_IDLE;
 }
 
 void config_persistence_retry_failed(ConfigPersistence *cp) {
