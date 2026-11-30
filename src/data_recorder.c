@@ -316,11 +316,6 @@ void data_recorder_send_reply(DataRecorderReply *reply, size_t request_len) {
         return;
     }
 
-    if (reply->max_len == 7) {
-        SEND_APP_DATA(reply->buf, 7, reply->len);
-    } else if (reply->max_len == 256) {
-        SEND_APP_DATA(reply->buf, 256, reply->len);
-    } else {
-        SEND_APP_DATA(reply->buf, SEND_BUF_MAX_SIZE, reply->len);
-    }
+    int32_t send_ind = reply->len > reply->max_len ? SEND_BUF_MAX_SIZE + 1 : reply->len;
+    SEND_APP_DATA(reply->buf, SEND_BUF_MAX_SIZE, send_ind);
 }
