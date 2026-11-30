@@ -758,10 +758,9 @@ static bool config_can_persist_now(const Data *d, time_t now) {
     case STATE_RUNNING:
         return false;
     case STATE_READY:
-        return (now - d->time.disengage_timer) > (time_t) (1.0f * SYSTEM_TICK_RATE_HZ);
     case STATE_DISABLED:
     case STATE_STARTUP:
-        return true;
+        return (now - d->time.disengage_timer) > (time_t) (1.0f * SYSTEM_TICK_RATE_HZ);
     }
 
     return false;
@@ -796,7 +795,7 @@ static void acknowledge_cfg_write_locked(Data *d) {
 
 static void finish_config_persistence(Data *d, bool stored) {
     config_persistence_finish(&d->config_persistence, stored);
-    if (stored) {
+    if (stored && !d->stopping) {
         acknowledge_cfg_write_locked(d);
     }
 }
@@ -2245,10 +2244,11 @@ static bool flywheel_stop_begin_locked(Data *d) {
     }
 
     beep_on(d, 1);
-    d->flywheel_abort = false;
+    d->flywheel_abort = true;
 
     if (config_persistence_has_snapshot(&d->config_persistence)) {
         d->state.mode = MODE_NORMAL;
+        d->flywheel_abort = false;
         d->float_conf = d->config_persistence.snapshot;
         configure_locked(d);
         return false;
@@ -3243,12 +3243,12 @@ static void stop(void *arg) {
         }
     }
     log_msg("Terminating.");
-    motor_data_destroy(&d->motor);
-    leds_destroy(&d->leds);
     if (still_busy) {
         log_error("Timed out waiting for in-flight config I/O during stop; retaining state.");
         return;
     }
+    motor_data_destroy(&d->motor);
+    leds_destroy(&d->leds);
     if (d->cfg_mutex) {
         VESC_IF->free(d->cfg_mutex);
     }
