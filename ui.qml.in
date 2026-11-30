@@ -414,7 +414,6 @@ Item {
         function writeConfig() {
             if (!canWriteConfig()) return false;
 
-            unsetDefault();
             vescCommands.customConfigSet(0, pkgConfig);
             syncAfterConfigWrite();
             update();
