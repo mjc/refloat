@@ -227,18 +227,21 @@ static int32_t build_data(const DataRecord *dr, size_t offset, uint8_t *buf, int
     return ind;
 }
 
-void data_recorder_request(DataRecord *dr, lib_mutex cfg_mutex, uint8_t *buffer, size_t len) {
-    VESC_IF->mutex_lock(cfg_mutex);
+DataRecorderError data_recorder_request_locked(
+    DataRecord *dr, uint8_t *buffer, size_t len, DataRecorderReply *reply
+) {
+    reply->len = 0;
+    reply->max_len = 0;
+    reply->error = DATA_RECORDER_ERR_NONE;
+
     if (!dr->enabled) {
-        VESC_IF->mutex_unlock(cfg_mutex);
-        log_error("Data Record not supported.");
-        return;
+        reply->error = DATA_RECORDER_ERR_UNSUPPORTED;
+        return reply->error;
     }
 
     if (len < 2) {
-        VESC_IF->mutex_unlock(cfg_mutex);
-        log_error("Data Record request missing data.");
-        return;
+        reply->error = DATA_RECORDER_ERR_MISSING_DATA;
+        return reply->error;
     }
 
     int32_t ind = 0;
@@ -247,9 +250,8 @@ void data_recorder_request(DataRecord *dr, lib_mutex cfg_mutex, uint8_t *buffer,
     if (mode == 1) {  // control
         if (sub_mode > 0) {
             if (len < 3) {
-                VESC_IF->mutex_unlock(cfg_mutex);
-                log_error("Data Record request missing value, length: %u", len);
-                return;
+                reply->error = DATA_RECORDER_ERR_MISSING_VALUE;
+                return reply->error;
             }
             uint8_t value = buffer[ind++];
             if (sub_mode == 1) {  // start/stop recording
@@ -268,39 +270,57 @@ void data_recorder_request(DataRecord *dr, lib_mutex cfg_mutex, uint8_t *buffer,
             }
         }
         // sub_mode 0 is a no-op, just return the status
-        uint8_t status_buf[7];
-        int32_t status_ind = build_status(dr, status_buf);
-        VESC_IF->mutex_unlock(cfg_mutex);
-        SEND_APP_DATA(status_buf, 7, status_ind);
+        reply->max_len = 7;
+        reply->len = build_status(dr, reply->buf);
     } else if (mode == 2) {  // send
         if (sub_mode == 1) {  // header
             // pause recording; in theory a race, but the delay between sending the header
             // and getting a data request should be enough for any writing to end
             stop_recording(dr);
-            static const int bufsize = 256;
-            uint8_t header_buf[bufsize];
-            int32_t header_ind = build_header(dr, header_buf);
-            VESC_IF->mutex_unlock(cfg_mutex);
-            SEND_APP_DATA(header_buf, bufsize, header_ind);
+            reply->max_len = 256;
+            reply->len = build_header(dr, reply->buf);
         } else if (sub_mode == 2) {  // data
             if (len < 6) {
-                VESC_IF->mutex_unlock(cfg_mutex);
-                log_error("Data Record request missing offset, length: %u", len);
-                return;
+                reply->error = DATA_RECORDER_ERR_MISSING_OFFSET;
+                return reply->error;
             }
 
             size_t offset = buffer_get_uint32(buffer, &ind);
-            static const int bufsize = SEND_BUF_MAX_SIZE;
-            uint8_t data_buf[bufsize];
-            int32_t data_ind = build_data(dr, offset, data_buf, bufsize);
-            VESC_IF->mutex_unlock(cfg_mutex);
-            if (data_ind > 0) {
-                SEND_APP_DATA(data_buf, bufsize, data_ind);
-            }
-        } else {
-            VESC_IF->mutex_unlock(cfg_mutex);
+            reply->max_len = SEND_BUF_MAX_SIZE;
+            reply->len = build_data(dr, offset, reply->buf, SEND_BUF_MAX_SIZE);
         }
+    }
+
+    return reply->error;
+}
+
+void data_recorder_send_reply(DataRecorderReply *reply, size_t request_len) {
+    switch (reply->error) {
+    case DATA_RECORDER_ERR_UNSUPPORTED:
+        log_error("Data Record not supported.");
+        return;
+    case DATA_RECORDER_ERR_MISSING_DATA:
+        log_error("Data Record request missing data.");
+        return;
+    case DATA_RECORDER_ERR_MISSING_VALUE:
+        log_error("Data Record request missing value, length: %u", request_len);
+        return;
+    case DATA_RECORDER_ERR_MISSING_OFFSET:
+        log_error("Data Record request missing offset, length: %u", request_len);
+        return;
+    case DATA_RECORDER_ERR_NONE:
+        break;
+    }
+
+    if (reply->len <= 0) {
+        return;
+    }
+
+    if (reply->max_len == 7) {
+        SEND_APP_DATA(reply->buf, 7, reply->len);
+    } else if (reply->max_len == 256) {
+        SEND_APP_DATA(reply->buf, 256, reply->len);
     } else {
-        VESC_IF->mutex_unlock(cfg_mutex);
+        SEND_APP_DATA(reply->buf, SEND_BUF_MAX_SIZE, reply->len);
     }
 }

@@ -1619,14 +1619,13 @@ static void cmd_lock(Data *d, unsigned char *cfg) {
 
     if (config_persistence_has_snapshot(&d->config_persistence)) {
         // Preserve any pending or failed config changes instead of reverting to stale EEPROM.
+        bool can_persist = config_can_persist_now(d, vesc_system_time_ticks());
         RefloatConfig next_conf = d->config_persistence.snapshot;
         next_conf.disabled = disabled;
         d->float_conf = next_conf;
         state_set_disabled(&d->state, disabled);
         configure_locked(d);
-        should_write = config_persistence_request(
-            &d->config_persistence, &next_conf, config_can_persist_now(d, vesc_system_time_ticks())
-        );
+        should_write = config_persistence_request(&d->config_persistence, &next_conf, can_persist);
     } else {
         need_read = config_persistence_begin_read(&d->config_persistence);
     }
@@ -1641,16 +1640,16 @@ static void cmd_lock(Data *d, unsigned char *cfg) {
             callback_leave_locked(d);
             return;
         }
-        RefloatConfig next_conf =
-            d->config_persistence.write_during_read ? d->float_conf : d->config_persistence.io_conf;
+        bool can_persist = config_can_persist_now(d, vesc_system_time_ticks());
+        RefloatConfig next_conf = d->config_persistence.write_during_read
+            ? d->config_persistence.snapshot
+            : d->config_persistence.io_conf;
         next_conf.disabled = disabled;
         d->float_conf = next_conf;
         state_set_disabled(&d->state, disabled);
         configure_locked(d);
         config_persistence_finish_read(&d->config_persistence);
-        should_write = config_persistence_request(
-            &d->config_persistence, &next_conf, config_can_persist_now(d, vesc_system_time_ticks())
-        );
+        should_write = config_persistence_request(&d->config_persistence, &next_conf, can_persist);
         VESC_IF->mutex_unlock(d->cfg_mutex);
     }
 
@@ -1714,10 +1713,9 @@ static void cmd_handtest(Data *d, unsigned char *cfg) {
     if (need_read) {
         bool read_ok = read_cfg_struct_from_eeprom(&d->config_persistence.io_conf, false);
         VESC_IF->mutex_lock(d->cfg_mutex);
-        if (!d->stopping && d->state.mode == MODE_HANDTEST) {
+        if (read_ok && !d->stopping && d->state.mode == MODE_HANDTEST) {
             d->state.mode = MODE_NORMAL;
-            if (read_ok && d->state.state == STATE_READY &&
-                !d->config_persistence.write_during_read) {
+            if (d->state.state == STATE_READY && !d->config_persistence.write_during_read) {
                 d->float_conf = d->config_persistence.io_conf;
                 config_persistence_supersede(&d->config_persistence, &d->float_conf);
                 configure_locked(d);
@@ -2097,10 +2095,6 @@ static void cmd_flywheel_toggle_locked(Data *d, unsigned char *cfg, int len, boo
         return;
     }
 
-    if (config_persistence_is_busy(&d->config_persistence)) {
-        return;
-    }
-
     // cfg[0]: Command (0 = stop, 1 = start)
     // All of the below are mandatory, but can be 0 to just use defaults
     // cfg[1]: AngleP: kp*10 (e.g. 90: P=9.0)
@@ -2118,6 +2112,10 @@ static void cmd_flywheel_toggle_locked(Data *d, unsigned char *cfg, int len, boo
             timer_refresh(&d->time, &d->time.disengage_timer);
             *need_read = flywheel_stop_begin_locked(d);
         }
+        return;
+    }
+
+    if (config_persistence_is_busy(&d->config_persistence)) {
         return;
     }
 
@@ -2223,10 +2221,10 @@ static void flywheel_stop_finish_read(Data *d) {
     bool read_ok = read_cfg_struct_from_eeprom(&d->config_persistence.io_conf, false);
 
     VESC_IF->mutex_lock(d->cfg_mutex);
-    if (!d->stopping && d->state.mode == MODE_FLYWHEEL) {
+    if (read_ok && !d->stopping && d->state.mode == MODE_FLYWHEEL) {
         d->state.mode = MODE_NORMAL;
         d->flywheel_abort = false;
-        if (read_ok && !d->config_persistence.write_during_read) {
+        if (!d->config_persistence.write_during_read) {
             d->float_conf = d->config_persistence.io_conf;
             config_persistence_supersede(&d->config_persistence, &d->float_conf);
             configure_locked(d);
@@ -3014,7 +3012,13 @@ static void on_command_received(unsigned char *buffer, unsigned int len) {
         return;
     }
     case COMMAND_DATA_RECORD: {
-        data_recorder_request(&d->data_record, d->cfg_mutex, &buffer[2], len - 2);
+        if (!callback_enter(d)) {
+            return;
+        }
+        DataRecorderReply reply;
+        data_recorder_request_locked(&d->data_record, &buffer[2], len - 2, &reply);
+        callback_leave_locked(d);
+        data_recorder_send_reply(&reply, len - 2);
         return;
     }
     case COMMAND_ALERTS_LIST: {
@@ -3133,11 +3137,10 @@ static bool set_cfg(uint8_t *buffer) {
         candidate->disabled = false;
     }
 
+    bool can_persist = config_can_persist_now(d, vesc_system_time_ticks());
     d->float_conf = *candidate;
     configure_locked(d);
-    should_write = config_persistence_request(
-        &d->config_persistence, candidate, config_can_persist_now(d, vesc_system_time_ticks())
-    );
+    should_write = config_persistence_request(&d->config_persistence, candidate, can_persist);
     if (!should_write) {
         callback_leave_locked(d);
         VESC_IF->free(candidate);
@@ -3186,13 +3189,14 @@ static void stop(void *arg) {
     if (d->main_thread) {
         VESC_IF->request_terminate(d->main_thread);
     }
+    bool still_busy = false;
     if (d->cfg_mutex) {
-        for (int i = 0; i < 3500; ++i) {
+        for (int i = 0; i < 10000; ++i) {
             VESC_IF->mutex_lock(d->cfg_mutex);
-            bool busy =
+            still_busy =
                 d->active_callbacks > 0 || config_persistence_is_busy(&d->config_persistence);
             VESC_IF->mutex_unlock(d->cfg_mutex);
-            if (!busy) {
+            if (!still_busy) {
                 break;
             }
             VESC_IF->sleep_us(1000);
@@ -3201,6 +3205,10 @@ static void stop(void *arg) {
     log_msg("Terminating.");
     motor_data_destroy(&d->motor);
     leds_destroy(&d->leds);
+    if (still_busy) {
+        log_error("Timed out waiting for in-flight config I/O during stop; retaining state.");
+        return;
+    }
     if (d->cfg_mutex) {
         VESC_IF->free(d->cfg_mutex);
     }
