@@ -374,10 +374,35 @@ Item {
             }
         }
 
+        function canWriteConfig() {
+            if (!checkConfig()) return false;
+            if (state.pkgState === state.s_Disconnected) {
+                VescIf.emitStatusMessage("Cannot write config while disconnected", false);
+                return false;
+            }
+            if (state.pkgMode !== state.m_Normal) {
+                var modeName = state.pkgModeString || "special";
+                VescIf.emitStatusMessage("Cannot write config in %1 mode".arg(modeName), false);
+                return false;
+            }
+            return true;
+        }
+
+        function syncAfterConfigWrite() {
+            unsetDefault();
+            if (state.pkgState === state.s_Running) {
+                // Firmware clears disabled and defers EEPROM persistence while running.
+                pkgConfig.updateParamBool("disabled", false);
+                VescIf.emitStatusMessage("Config write sent; EEPROM write deferred until parked", true);
+            }
+        }
+
         // Called explicitly after the Write button in Refloat Cfg qml page is pressed
         function configWritten() {
+            if (!canWriteConfig()) return;
+
             disarmDueUpdate();
-            unsetDefault();
+            syncAfterConfigWrite();
             update();
         }
 
@@ -387,11 +412,12 @@ Item {
         }
 
         function writeConfig() {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return false;
 
-            unsetDefault();
             vescCommands.customConfigSet(0, pkgConfig);
+            syncAfterConfigWrite();
             update();
+            return true;
         }
 
         function isDefault() {
@@ -410,7 +436,11 @@ Item {
         }
 
         function setDisabled(disabled) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return;
+            if (disabled && state.pkgState === state.s_Running) {
+                VescIf.emitStatusMessage("Cannot disable package while running", false);
+                return;
+            }
 
             pkgConfig.updateParamBool("disabled", disabled);
             writeConfig();
@@ -523,10 +553,10 @@ Item {
         }
 
         function applyConfig(config) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return false;
 
             if (!versionCompatible(config)) {
-                return;
+                return false;
             }
 
             for (let [key, value] of Object.entries(config.settings)) {
@@ -545,7 +575,7 @@ Item {
                 }
             }
 
-            writeConfig();
+            return writeConfig();
         }
 
         function diffConfig(other) {
@@ -590,7 +620,7 @@ Item {
 
         // TODO don't do this...
         function setInputTiltRemoteType(type) {
-            if (!checkConfig()) return;
+            if (!canWriteConfig()) return;
 
             if (pkgConfig.getParamEnum("inputtilt_remote_type", 0) != 1) {
                 pkgConfig.updateParamEnum("inputtilt_remote_type", 1);
@@ -5030,6 +5060,7 @@ Item {
                         Button {
                             Layout.alignment: Qt.AlignHCenter
 
+                            enabled: state.pkgMode === state.m_Normal && state.pkgState !== state.s_Running
                             text: state.pkgState === state.s_Disabled ? "Enable Refloat" : "Disable Refloat"
 
                             onClicked: {
@@ -6227,9 +6258,10 @@ Item {
         }
 
         onApplied: {
-            packageConfig.applyConfig(config);
-            close();
-            tuneArchiveDialog.close();
+            if (packageConfig.applyConfig(config)) {
+                close();
+                tuneArchiveDialog.close();
+            }
         }
 
         // "Keep Defaults" — uses RejectRole for middle position on Android
