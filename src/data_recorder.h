@@ -39,27 +39,6 @@ void data_recorder_trigger(DataRecord *dr, bool engage);
 
 void data_recorder_sample(DataRecord *dr, const Data *data, time_t time);
 
-#include "lib/utils.h"
-
-typedef enum {
-    DATA_RECORDER_ERR_NONE = 0,
-    DATA_RECORDER_ERR_UNSUPPORTED,
-    DATA_RECORDER_ERR_MISSING_DATA,
-    DATA_RECORDER_ERR_MISSING_VALUE,
-    DATA_RECORDER_ERR_MISSING_OFFSET,
-} DataRecorderError;
-
-typedef struct {
-    uint8_t buf[SEND_BUF_MAX_SIZE];
-    int32_t len;
-    int32_t max_len;
-    DataRecorderError error;
-} DataRecorderReply;
-
-DataRecorderError data_recorder_request_locked(
-    DataRecord *dr, uint8_t *buffer, size_t len, DataRecorderReply *reply
-);
-
-void data_recorder_send_reply(DataRecorderReply *reply, size_t request_len);
+void data_recorder_request(DataRecord *dr, uint8_t *buffer, size_t len);
 
 void data_recorder_send_experiment_plot(DataRecord *dr);
