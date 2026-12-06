@@ -1133,6 +1133,66 @@ static void write_cfg_to_eeprom(Data *d) {
     }
 }
 
+static bool is_backup_state_idle(const Data *d, RunState state) {
+    if (d->state.mode != MODE_NORMAL) {
+        return false;
+    }
+
+    if (state == STATE_READY) {
+        bool has_footpad_sensor =
+            d->float_conf.fault_adc1 > 0.0f || d->float_conf.fault_adc2 > 0.0f;
+        if (d->state.darkride || (has_footpad_sensor && d->footpad.state != FS_NONE) ||
+            !isnan(d->remote.move_speed)) {
+            return false;
+        }
+    } else if (state != STATE_DISABLED) {
+        return false;
+    }
+
+    return d->motor.abs_erpm <= 100.0f && d->motor.abs_erpm_smooth.value <= 100.0f;
+}
+
+static bool can_store_backup_data(const Data *d) {
+    RunState state = d->state.state;
+    if (!is_backup_state_idle(d, state)) {
+        return false;
+    }
+
+    // Sample timers before the live tick counter so higher-priority updates to
+    // disengage_timer or brake_timer cannot make unsigned subtraction wrap.
+    time_t disengage_timer = d->time.disengage_timer;
+    time_t brake_timer = d->motor_control.brake_timer;
+    time_t now = vesc_system_time_ticks();
+    const time_t disengage_cooldown = (time_t) (1.0f * SYSTEM_TICK_RATE_HZ);
+    // Allow a small margin past motor_control_apply()'s 1 s brake release (which
+    // compares against d->time.now) so the motor is already released.
+    const time_t brake_cooldown = (time_t) (1.1f * SYSTEM_TICK_RATE_HZ);
+
+    if (now - disengage_timer <= disengage_cooldown) {
+        return false;
+    }
+
+    const bool brake_cooldown_elapsed = now - brake_timer > brake_cooldown;
+    if (state == STATE_READY && !brake_cooldown_elapsed) {
+        return false;
+    }
+
+    // Re-check state and timers after sampling the clock to reject mid-check
+    // transitions from refloat_thd or imu_ref_callback.
+    if (VESC_IF->should_terminate()) {
+        return false;
+    }
+
+    state = d->state.state;
+    if (!is_backup_state_idle(d, state) || d->time.disengage_timer != disengage_timer) {
+        return false;
+    }
+
+    return state == STATE_DISABLED ||
+        (state == STATE_READY && brake_cooldown_elapsed &&
+         d->motor_control.brake_timer == brake_timer);
+}
+
 static void aux_thd(void *arg) {
     Data *d = (Data *) arg;
 
@@ -1162,8 +1222,13 @@ static void aux_thd(void *arg) {
         leds_update(&d->leds, &d->state, &d->motor, d->footpad.state);
 
         // store odometer if we've gone more than 200m
-        if (!running && VESC_IF->mc_get_odometer() > d->odometer + 200) {
-            VESC_IF->store_backup_data();
+        uint64_t current_odometer = VESC_IF->mc_get_odometer();
+        if (current_odometer < d->odometer) {
+            d->odometer = current_odometer;
+        } else if (current_odometer - d->odometer > 200 && can_store_backup_data(d)) {
+            if (!VESC_IF->store_backup_data()) {
+                log_error("Failed to store backup data.");
+            }
             d->odometer = VESC_IF->mc_get_odometer();
         }
 
