@@ -149,7 +149,7 @@ void motor_data_update(MotorData *m, float dt) {
 
     biquad_update(&m->filt_current, m->dir_current);
     m->torque = m->filt_current.value / m->speed_constant;
-    if (m->abs_erpm > 250 || m->torque < 18.0f) {
+    if (m->abs_erpm > 250 || fabsf(m->torque) < 18.0f) {
         m->forward = m->erpm >= 0.0f;
     } else {
         m->forward = m->torque >= 0.0f;
