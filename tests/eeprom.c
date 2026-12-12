@@ -219,6 +219,7 @@ static bool store_word(eeprom_var *v, int addr) {
         io.reenter = false;
         tick();
         assert(live->state.state == STATE_READY);
+        assert(live->startup_pitch_tolerance == live->float_conf.startup_pitch_tolerance);
         uint8_t buffer[SERIALIZED_CONFIG_LENGTH];
         assert(get_config(buffer, true) == SERIALIZED_CONFIG_LENGTH);
         assert(!set_config(buffer));
@@ -415,6 +416,8 @@ static void test_commands(void) {
     restart(&previous);
     send_command(SAVE, 0);
     send_command(SAVE, 0);
+    io.fail_read = io.reads + 1;
+    send_command(SAVE, 0);
     assert(io.writes == 0);
     assert(live->beep_num_left && live->leds.confirm_animation_start == now());
 
@@ -443,7 +446,8 @@ static void test_commands(void) {
     live->float_conf.kp += 1;
     live->state.state = STATE_READY;
     live->imu.timeout_timer = 0;
-    live->startup_pitch_tolerance = live->float_conf.startup_pitch_tolerance;
+    // The READY tick must still expire the dirty landing margin during a save.
+    live->startup_pitch_tolerance = live->float_conf.startup_pitch_tolerance + 10;
     io.reenter = true;
     send_command(SAVE, 0);
     assert(!io.reenter && io.writes == 3 && io.addresses[1] == 1);
