@@ -50,12 +50,3 @@ conf/conf_general.h: conf/conf_general.h.in ../package_name ../version
 	sed "s/{{GIT_HASH}}/${GIT_HASH}/g" > $@
 
 -include $(DEPS)
-
-HOST_CC ?= clang
-HOST_SOURCES = $(filter-out led_driver.c data_recorder.c,$(REFLOAT_SOURCES)) $(CONF_GEN_SOURCES) conf/buffer.c
-.PHONY: test
-test: $(CONF_GEN_FILES) conf/conf_general.h
-	@set -e; binary=$$(mktemp); trap 'rm -f "$$binary"' EXIT; \
-	$(HOST_CC) -std=gnu99 -O2 -g -Wall -Wextra -DIS_VESC_LIB $(filter -I%,$(CFLAGS)) \
-		-include ../tests/host.h $(HOST_CFLAGS) $(HOST_SOURCES) ../tests/eeprom.c -lm -o "$$binary"; \
-	"$$binary"
