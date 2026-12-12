@@ -43,6 +43,7 @@
 #include "torque_tilt.h"
 #include "turn_tilt.h"
 
+#include <stdatomic.h>
 #include <vesc_c_if.h>
 
 typedef struct {
@@ -50,6 +51,7 @@ typedef struct {
     lib_thread aux_thread;
 
     RefloatConfig float_conf;
+    atomic_bool config_busy;
 
     // Firmware version, passed in from Lisp
     int fw_version_major, fw_version_minor, fw_version_beta;
