@@ -45,3 +45,7 @@ clean:
 	$(MAKE) -C src clean
 
 .PHONY: all clean src
+
+.PHONY: test
+test:
+	$(MAKE) -C src test
