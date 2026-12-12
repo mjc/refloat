@@ -769,6 +769,16 @@ static void imu_ref_callback(float *acc, float *gyro, float *mag, float dt) {
     data_recorder_sample(&d->data_record, d, time);
 }
 
+// Configuration callbacks can overlap each other and the transition to riding.
+// Never block the control loop or hold a system lock over EEPROM operations.
+static bool try_lock_config(Data *d) {
+    return !__atomic_test_and_set(&d->config_busy, __ATOMIC_ACQUIRE);
+}
+
+static void unlock_config(Data *d) {
+    __atomic_clear(&d->config_busy, __ATOMIC_RELEASE);
+}
+
 static void refloat_thd(void *arg) {
     Data *d = (Data *) arg;
 
@@ -860,8 +870,18 @@ static void refloat_thd(void *arg) {
             d->beep_reason = BEEP_ERROR;
         }
 
+        // Serialize startup, flywheel mode changes and all engagement paths with saves.
+        RunState state = d->state.state;
+        bool idle = state != STATE_RUNNING;
+        if (idle) {
+            if (!try_lock_config(d)) {
+                continue;
+            }
+            state = d->state.state;
+        }
+
         // Control Loop State Logic
-        switch (d->state.state) {
+        switch (state) {
         case (STATE_STARTUP):
             if (VESC_IF->imu_startup_done()) {
                 reset_runtime_vars(d);
@@ -1081,56 +1101,88 @@ static void refloat_thd(void *arg) {
             break;
         }
 
+        if (idle) {
+            unlock_config(d);
+        }
+
         int32_t ticks =
             lrintf(VESC_IF->timer_seconds_elapsed_since(loop_timer) * SYSTEM_TICK_RATE_HZ);
         sleep_ticks = max(d->main_loop_ticks - ticks, 1);
     }
 }
 
-// TODO: The required buffer size is not provided by the confparser. Until it's
-// added, use a number that should always be bigger. On a config write, we
-// check if we've written past the buffer end and crash. On a config read,
-// there's no way to check and the trailing end of the config will have bogus
-// numbers read from the EEPROM.
-#ifndef SERIALIZED_CONFIG_LENGTH
-#define SERIALIZED_CONFIG_LENGTH 320
-#endif
+enum {
+    CONFIG_WORDS = (SERIALIZED_CONFIG_LENGTH + sizeof(uint32_t) - 1) / sizeof(uint32_t)
+};
 
-static void write_cfg_to_eeprom(Data *d) {
-    const size_t words = (SERIALIZED_CONFIG_LENGTH - 1) / 4 + 1;
-    const size_t bufsize = words * 4;
-    uint32_t *buffer = VESC_IF->malloc(bufsize);
-    if (!buffer) {
-        log_error("Failed to write config: Out of memory.");
-        return;
-    }
-    memset(buffer, 0, bufsize);
+static bool word_matches(int address, uint32_t expected) {
+    eeprom_var v;
+    return VESC_IF->read_eeprom_var(&v, address) && v.as_u32 == expected;
+}
 
-    uint32_t written_bytes = confparser_serialize_refloatconfig((uint8_t *) buffer, &d->float_conf);
-    if (written_bytes > bufsize) {
-        log_error("Config write buffer overflow, terminating.");
-        fatal_error_terminate();
-    }
+static bool store_word(int address, uint32_t value) {
+    eeprom_var v = {.as_u32 = value};
+    return VESC_IF->store_eeprom_var(&v, address);
+}
 
-    bool write_ok = true;
-    for (uint32_t i = 0; i < words; ++i) {
+// Word zero is the generated schema signature. It is the only validity check on boot.
+// The caller holds config_busy from candidate selection through publication.
+static bool commit_config(const uint32_t *words) {
+    bool changed[CONFIG_WORDS];
+    eeprom_var signature;
+    // A false read can also mean a blank slot. Retry before treating it as missing.
+    bool found = VESC_IF->read_eeprom_var(&signature, 0) || VESC_IF->read_eeprom_var(&signature, 0);
+    bool valid = found && signature.as_u32 == words[0];
+    bool identical = valid;
+    for (int i = 1; i < CONFIG_WORDS; ++i) {
         eeprom_var v;
-        v.as_u32 = buffer[i];
-        if (!VESC_IF->store_eeprom_var(&v, i)) {
-            write_ok = false;
-            break;
+        bool present = VESC_IF->read_eeprom_var(&v, i);
+        // The API also returns false for unwritten addresses. Only expect gaps
+        // when recovering an uncommitted image or provisioning an empty one.
+        if (!present && valid) {
+            return false;
+        }
+        changed[i] = !present || v.as_u32 != words[i];
+        identical = identical && !changed[i];
+    }
+    if (identical) {
+        return true;
+    }
+
+    // Both halves differ, even if the underlying store tears at 16 bits.
+    uint32_t invalid = ~words[0];
+    if (!store_word(0, invalid) || !word_matches(0, invalid)) {
+        return false;
+    }
+    for (int i = 1; i < CONFIG_WORDS; ++i) {
+        if (changed[i] && !store_word(i, words[i])) {
+            return false;
         }
     }
-
-    VESC_IF->free(buffer);
-
-    if (write_ok) {
-        log_msg("Config written: %uB", written_bytes);
-        beep_alert(d, 1, 0);
-        leds_status_confirm(&d->leds);
-    } else {
-        log_error("Failed to write config.");
+    for (int i = 1; i < CONFIG_WORDS; ++i) {
+        if (!word_matches(i, words[i])) {
+            return false;
+        }
     }
+    return store_word(0, words[0]) && word_matches(0, words[0]);
+}
+
+static bool write_cfg_to_eeprom(Data *d, const RefloatConfig *cfg) {
+    uint32_t *words = VESC_IF->malloc(CONFIG_WORDS * sizeof(*words));
+    if (!words) {
+        return false;
+    }
+    memset(words, 0, CONFIG_WORDS * sizeof(*words));
+    int32_t length = confparser_serialize_refloatconfig((uint8_t *) words, cfg);
+    bool ok = length == SERIALIZED_CONFIG_LENGTH && commit_config(words);
+    VESC_IF->free(words);
+
+    if (ok) {
+        log_msg("Config saved: %dB", length);
+        beep_alert(d, 1, false);
+        leds_status_confirm(&d->leds);
+    }
+    return ok;
 }
 
 static void aux_thd(void *arg) {
@@ -1178,41 +1230,36 @@ static void aux_thd(void *arg) {
     }
 }
 
-static void read_cfg_from_eeprom(Data *d) {
-    uint32_t words = (SERIALIZED_CONFIG_LENGTH - 1) / 4 + 1;
-    uint32_t *buffer = VESC_IF->malloc(words * sizeof(uint32_t));
-    if (!buffer) {
-        log_error("Failed to read config: Out of memory.");
-        return;
+static bool read_cfg_from_eeprom(RefloatConfig *cfg) {
+    uint32_t *words = VESC_IF->malloc(CONFIG_WORDS * sizeof(*words));
+    if (!words) {
+        return false;
     }
-
-    eeprom_var v;
-    bool read_ok = true;
-    for (uint32_t i = 0; i < words; ++i) {
+    for (int i = 0; i < CONFIG_WORDS; ++i) {
+        eeprom_var v;
         if (!VESC_IF->read_eeprom_var(&v, i)) {
-            read_ok = false;
-            break;
+            VESC_IF->free(words);
+            return false;
         }
-        buffer[i] = v.as_u32;
+        words[i] = v.as_u32;
     }
+    bool ok = confparser_deserialize_refloatconfig((uint8_t *) words, cfg);
+    VESC_IF->free(words);
+    return ok;
+}
 
-    if (read_ok) {
-        if (!confparser_deserialize_refloatconfig((uint8_t *) buffer, &d->float_conf)) {
-            log_error("Failed to deserialize config, using defaults.");
-            confparser_set_defaults_refloatconfig(&d->float_conf);
-        }
-    } else {
-        log_error("Failed to read config, using defaults.");
+// Startup and exiting temporary modes must always have a usable normal config.
+static void load_cfg_or_defaults(Data *d) {
+    if (!read_cfg_from_eeprom(&d->float_conf)) {
+        log_error("Failed to load config, using defaults.");
         confparser_set_defaults_refloatconfig(&d->float_conf);
     }
-
-    VESC_IF->free(buffer);
 }
 
 static void data_init(Data *d) {
     memset(d, 0, sizeof(Data));
 
-    read_cfg_from_eeprom(d);
+    load_cfg_or_defaults(d);
 
     time_init(&d->time);
 
@@ -1461,14 +1508,37 @@ static void cmd_print_info(Data *d) {
     unused(d);
 }
 
-static void cmd_lock(Data *d, unsigned char *cfg) {
-    if (d->state.state != STATE_RUNNING) {
-        // restore config before locking to avoid accidentally writing temporary changes
-        read_cfg_from_eeprom(d);
-        d->float_conf.disabled = cfg[0];
-        state_set_disabled(&d->state, cfg[0]);
-        write_cfg_to_eeprom(d);
+typedef enum {
+    CONFIG_SET,
+    CONFIG_RESTORE,
+    CONFIG_LOCK
+} ConfigAction;
+
+static bool update_config(Data *d, ConfigAction action, const uint8_t *value) {
+    RefloatConfig *candidate = VESC_IF->malloc(sizeof(*candidate));
+    if (!candidate) {
+        return false;
     }
+    bool ok;
+    if (action == CONFIG_SET) {
+        ok = confparser_deserialize_refloatconfig(value, candidate);
+        candidate->meta.is_default = false;
+    } else {
+        // LOCK must never persist temporary tuning or overwrite a failed read with defaults.
+        ok = read_cfg_from_eeprom(candidate);
+        if (action == CONFIG_LOCK) {
+            candidate->disabled = *value;
+        }
+    }
+    if (ok && action != CONFIG_RESTORE) {
+        ok = write_cfg_to_eeprom(d, candidate);
+    }
+    if (ok) {
+        d->float_conf = *candidate;
+        configure(d);
+    }
+    VESC_IF->free(candidate);
+    return ok;
 }
 
 static void cmd_handtest(Data *d, unsigned char *cfg) {
@@ -1498,7 +1568,7 @@ static void cmd_handtest(Data *d, unsigned char *cfg) {
         d->float_conf.fault_delay_pitch = 50;
         d->float_conf.fault_delay_roll = 50;
     } else {
-        read_cfg_from_eeprom(d);
+        load_cfg_or_defaults(d);
         configure(d);
     }
 }
@@ -1998,7 +2068,7 @@ static void cmd_flywheel_toggle(Data *d, unsigned char *cfg, int len) {
 void flywheel_stop(Data *d) {
     beep_on(d, 1);
     d->state.mode = MODE_NORMAL;
-    read_cfg_from_eeprom(d);
+    load_cfg_or_defaults(d);
     configure(d);
 }
 
@@ -2511,40 +2581,8 @@ static void on_command_received(unsigned char *buffer, unsigned int len) {
         send_realtime_data(d);
         return;
     }
-    case COMMAND_RT_TUNE: {
-        cmd_runtime_tune(d, &buffer[2], len - 2);
-        return;
-    }
-    case COMMAND_TUNE_OTHER: {
-        if (len >= 14) {
-            cmd_runtime_tune_other(d, &buffer[2], len - 2);
-        } else {
-            log_error("Command data length incorrect: %u", len);
-        }
-        return;
-    }
-    case COMMAND_TUNE_TILT: {
-        if (len >= 7) {
-            cmd_runtime_tune_tilt(d, &buffer[2], len - 2);
-        } else {
-            log_error("Command data length incorrect: %u", len);
-        }
-        return;
-    }
     case COMMAND_REMOTE: {
         cmd_remote(d, &buffer[2], len - 2);
-        return;
-    }
-    case COMMAND_CFG_RESTORE: {
-        read_cfg_from_eeprom(d);
-        return;
-    }
-    case COMMAND_TUNE_DEFAULTS: {
-        cmd_tune_defaults(d);
-        return;
-    }
-    case COMMAND_CFG_SAVE: {
-        write_cfg_to_eeprom(d);
         return;
     }
     case COMMAND_PRINT_INFO: {
@@ -2561,30 +2599,6 @@ static void on_command_received(unsigned char *buffer, unsigned int len) {
     }
     case COMMAND_EXPERIMENT: {
         cmd_experiment(d, &buffer[2]);
-        return;
-    }
-    case COMMAND_LOCK: {
-        cmd_lock(d, &buffer[2]);
-        return;
-    }
-    case COMMAND_HANDTEST: {
-        cmd_handtest(d, &buffer[2]);
-        return;
-    }
-    case COMMAND_BOOSTER: {
-        if (len == 6) {
-            cmd_booster(d, &buffer[2]);
-        } else {
-            log_error("Command data length incorrect: %u", len);
-        }
-        return;
-    }
-    case COMMAND_FLYWHEEL: {
-        if (len >= 8) {
-            cmd_flywheel_toggle(d, &buffer[2], len - 2);
-        } else {
-            log_error("Command data length incorrect: %u", len);
-        }
         return;
     }
     case COMMAND_LCM_POLL: {
@@ -2641,12 +2655,83 @@ static void on_command_received(unsigned char *buffer, unsigned int len) {
         cmd_alerts_control(&d->alert_tracker, &buffer[2], len - 2);
         return;
     }
-    default: {
-        if (!VESC_IF->app_is_output_disabled()) {
-            log_error("Unknown command received: %u", command);
+    default:
+        break;
+    }
+
+    // All remaining commands can change the config or access its EEPROM image.
+    if (!try_lock_config(d)) {
+        log_error("Config busy, rejected command %u.", command);
+        return;
+    }
+    switch (command) {
+    case COMMAND_RT_TUNE: {
+        cmd_runtime_tune(d, &buffer[2], len - 2);
+        break;
+    }
+    case COMMAND_TUNE_OTHER: {
+        if (len >= 14) {
+            cmd_runtime_tune_other(d, &buffer[2], len - 2);
+        } else {
+            log_error("Command data length incorrect: %u", len);
         }
+        break;
     }
+    case COMMAND_TUNE_TILT: {
+        if (len >= 7) {
+            cmd_runtime_tune_tilt(d, &buffer[2], len - 2);
+        } else {
+            log_error("Command data length incorrect: %u", len);
+        }
+        break;
     }
+    case COMMAND_CFG_RESTORE:
+    case COMMAND_CFG_SAVE:
+    case COMMAND_LOCK: {
+        bool ok = false;
+        if (d->state.state != STATE_RUNNING && d->state.mode == MODE_NORMAL) {
+            if (command == COMMAND_CFG_SAVE) {
+                ok = write_cfg_to_eeprom(d, &d->float_conf);
+            } else if (command == COMMAND_CFG_RESTORE) {
+                ok = update_config(d, CONFIG_RESTORE, NULL);
+            } else if (len >= 3) {
+                ok = update_config(d, CONFIG_LOCK, &buffer[2]);
+            }
+        }
+        if (!ok) {
+            log_error("Config command %u failed.", command);
+        }
+        break;
+    }
+    case COMMAND_TUNE_DEFAULTS: {
+        cmd_tune_defaults(d);
+        break;
+    }
+    case COMMAND_HANDTEST: {
+        cmd_handtest(d, &buffer[2]);
+        break;
+    }
+    case COMMAND_BOOSTER: {
+        if (len == 6) {
+            cmd_booster(d, &buffer[2]);
+        } else {
+            log_error("Command data length incorrect: %u", len);
+        }
+        break;
+    }
+    case COMMAND_FLYWHEEL: {
+        if (len >= 8) {
+            cmd_flywheel_toggle(d, &buffer[2], len - 2);
+        } else {
+            log_error("Command data length incorrect: %u", len);
+        }
+        break;
+    }
+    default:
+        log_error("Unknown command received: %u", command);
+        break;
+    }
+    unlock_config(d);
 }
 
 // Called from Lisp on init to pass in the version info of the firmware
@@ -2693,6 +2778,9 @@ static int get_cfg(uint8_t *buffer, bool is_default) {
         }
         confparser_set_defaults_refloatconfig(cfg);
     } else {
+        if (!try_lock_config(d)) {
+            return 0;
+        }
         cfg = &d->float_conf;
     }
 
@@ -2700,6 +2788,8 @@ static int get_cfg(uint8_t *buffer, bool is_default) {
 
     if (is_default) {
         VESC_IF->free(cfg);
+    } else {
+        unlock_config(d);
     }
 
     return res;
@@ -2709,29 +2799,14 @@ static int get_cfg(uint8_t *buffer, bool is_default) {
 static bool set_cfg(uint8_t *buffer) {
     Data *d = (Data *) ARG;
 
-    // don't let users use the Refloat Cfg "write" button in special modes
-    if (d->state.mode != MODE_NORMAL) {
+    if (!try_lock_config(d)) {
         return false;
     }
 
-    bool res = confparser_deserialize_refloatconfig(buffer, &d->float_conf);
-
-    // don't allow to disable the package in the RUNNING state
-    if (d->state.state == STATE_RUNNING) {
-        d->float_conf.disabled = false;
-    }
-
-    // Always reset the is_default flag on writing - whatever we write we
-    // consider to not be the default config anymore
-    d->float_conf.meta.is_default = false;
-
-    // Store to EEPROM
-    if (res) {
-        write_cfg_to_eeprom(d);
-        configure(d);
-    }
-
-    return res;
+    bool ok = d->state.mode == MODE_NORMAL && d->state.state != STATE_RUNNING &&
+        update_config(d, CONFIG_SET, buffer);
+    unlock_config(d);
+    return ok;
 }
 
 static int get_cfg_xml(uint8_t **buffer) {
