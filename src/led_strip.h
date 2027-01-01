@@ -37,6 +37,7 @@ typedef struct {
     uint8_t length;
     LedColorOrder color_order;
     bool reverse;
+    bool bypass_master_fade;
     float brightness;
     TransitionData trans_data;
 } LedStrip;

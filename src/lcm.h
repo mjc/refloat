@@ -21,6 +21,7 @@
 #include "leds.h"
 #include "motor_data.h"
 #include "state.h"
+#include "vesc_c_if.h"
 
 #include <stddef.h>
 
@@ -36,6 +37,7 @@ typedef enum {
 
 #define MAX_LCM_NAME_LENGTH 20
 #define MAX_LCM_PAYLOAD_LENGTH 64
+#define LCM_PIXEL_RELAY_LENGTH (5 + 3 * LCM_PIXEL_COUNT)
 
 typedef struct {
     bool enabled;
@@ -47,11 +49,22 @@ typedef struct {
     char name[MAX_LCM_NAME_LENGTH];
     uint8_t payload[MAX_LCM_PAYLOAD_LENGTH];
     uint8_t payload_size;
+
+    // Shared by the auxiliary LED thread and the app-data handler.
+    lib_mutex pixels_mutex;
+    bool pixels_supported;
+    bool pixels_valid;
+    uint8_t pixels_relay[LCM_PIXEL_RELAY_LENGTH];
 } LcmData;
 
 void lcm_init(LcmData *lcm, CfgHwLeds *hw_cfg);
 
 void lcm_configure(LcmData *lcm, const Leds *leds);
+void lcm_destroy(LcmData *lcm);
+
+bool lcm_pixels_requested(const LcmData *lcm);
+// Called by the LED thread. NULL withdraws the published frame.
+void lcm_publish_pixels(LcmData *lcm, const uint32_t pixels[LCM_PIXEL_COUNT]);
 
 /**
  * Poll request from LCM with any data that need to be passed to the package.

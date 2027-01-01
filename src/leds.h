@@ -25,6 +25,7 @@
 #include "state.h"
 
 #define LEDS_REFRESH_RATE 30
+#define LCM_PIXEL_COUNT 10
 
 typedef struct {
     LedTransition transition;
@@ -102,8 +103,13 @@ void leds_set_enabled(Leds *leds, bool value);
 
 void leds_set_headlights_enabled(Leds *leds, bool value);
 
-void leds_update(
-    Leds *leds, const State *state, const MotorData *motor, FootpadSensorState fs_state
+// If requested and available, render ten 0xWWRRGGBB pixels for the LCM and return true.
+bool leds_update(
+    Leds *leds,
+    const State *state,
+    const MotorData *motor,
+    FootpadSensorState fs_state,
+    uint32_t lcm_pixels[LCM_PIXEL_COUNT]
 );
 
 void leds_status_confirm(Leds *leds);

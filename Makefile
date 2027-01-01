@@ -45,3 +45,17 @@ clean:
 	$(MAKE) -C src clean
 
 .PHONY: all clean src
+
+HOST_CC ?= cc
+
+.PHONY: test-lcm
+test-lcm:
+	@set -e; test_dir=$$(mktemp -d); trap 'rm -rf "$$test_dir"' EXIT; \
+	$(HOST_CC) -std=gnu99 -DIS_VESC_LIB -Wall -Wextra -Werror $(HOST_CFLAGS) \
+		-include tests/mock_vesc_if.h -Isrc -Ivesc_pkg_lib \
+		-isystem vesc_pkg_lib/stdperiph_stm32f4/CMSIS/ST \
+		-isystem vesc_pkg_lib/stdperiph_stm32f4/CMSIS/include \
+		-isystem vesc_pkg_lib/stdperiph_stm32f4/inc \
+		tests/lcm_pixels.c src/lcm.c src/leds.c src/led_strip.c src/state.c \
+		src/lib/utils.c src/conf/buffer.c -pthread -lm -o "$$test_dir/lcm_pixels"; \
+	"$$test_dir/lcm_pixels"
