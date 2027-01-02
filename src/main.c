@@ -1159,7 +1159,14 @@ static void aux_thd(void *arg) {
             &d->imu_freq_tracker, running, &d->time, &imu_freq_update_reconfigure
         );
 
-        leds_update(&d->leds, &d->state, &d->motor, d->footpad.state);
+        uint32_t pixels[LCM_PIXEL_COUNT] = {0};
+        bool stream = lcm_pixels_requested(&d->lcm);
+        bool rendered = leds_update(
+            &d->leds, &d->state, &d->motor, d->footpad.state, stream ? pixels : NULL
+        );
+        if (stream) {
+            lcm_publish_pixels(&d->lcm, rendered ? pixels : NULL);
+        }
 
         // store odometer if we've gone more than 200m
         if (!running && VESC_IF->mc_get_odometer() > d->odometer + 200) {
@@ -1176,6 +1183,7 @@ static void aux_thd(void *arg) {
 
         VESC_IF->sleep_us(1e6 / LEDS_REFRESH_RATE);
     }
+    lcm_publish_pixels(&d->lcm, NULL);
 }
 
 static void read_cfg_from_eeprom(Data *d) {
@@ -2429,7 +2437,7 @@ static void cmd_info(const Data *d, unsigned char *buf, int len) {
 
         // Backwards compatibility for the LED type - external used to be 3
         uint8_t led_type = d->float_conf.hardware.leds.mode;
-        if (led_type & LED_MODE_EXTERNAL) {
+        if (led_mode_has_external(d->float_conf.hardware.leds.mode)) {
             led_type = 3;
         }
 
@@ -2465,7 +2473,7 @@ static void cmd_info(const Data *d, unsigned char *buf, int len) {
         }
         if (d->float_conf.hardware.leds.mode != LED_MODE_OFF) {
             capabilities |= 1;
-            if (d->float_conf.hardware.leds.mode & LED_MODE_EXTERNAL) {
+            if (led_mode_has_external(d->float_conf.hardware.leds.mode)) {
                 capabilities |= 1 << 1;
             }
         }
@@ -2758,6 +2766,7 @@ static void stop(void *arg) {
     log_msg("Terminating.");
     motor_data_destroy(&d->motor);
     leds_destroy(&d->leds);
+    lcm_destroy(&d->lcm);
     VESC_IF->free(d);
 }
 

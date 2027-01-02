@@ -177,12 +177,18 @@ static void led_set_color(
         return;
     }
 
-    float br = brightness * leds->on_off_fade;
+    if (strip->bypass_master_fade) {
+        // A single white emitter is represented by equal RGB levels on the LCM.
+        uint8_t white = W(color);
+        color = RGB(max(R(color), white), max(G(color), white), max(B(color), white));
+    } else {
+        brightness *= leds->on_off_fade;
+    }
 
-    uint8_t r = R(color) * br + 0.5f;
-    uint8_t g = G(color) * br + 0.5f;
-    uint8_t b = B(color) * br + 0.5f;
-    uint8_t w = W(color) * br + 0.5f;
+    uint8_t r = R(color) * brightness + 0.5f;
+    uint8_t g = G(color) * brightness + 0.5f;
+    uint8_t b = B(color) * brightness + 0.5f;
+    uint8_t w = W(color) * brightness + 0.5f;
 
     if (blend < 1.0f) {
         uint32_t orig_color = strip->data[led];
@@ -542,9 +548,10 @@ static void status_animate(
     const MotorData *motor,
     float current_time,
     float blend,
-    float idle_blend
+    float idle_blend,
+    bool advance_utilization
 ) {
-    if (fabsf(VESC_IF->mc_get_rpm()) > ERPM_MOVING_THRESHOLD) {
+    if (advance_utilization && fabsf(VESC_IF->mc_get_rpm()) > ERPM_MOVING_THRESHOLD) {
         leds->status_idle_time = current_time;
     }
 
@@ -559,9 +566,11 @@ static void status_animate(
 
     float motor_utilization = fmaxf(duty, fmaxf(motor_current, battery_current));
     // 10 percent hysteresis
-    if (motor_utilization > leds->motor_utilization_threshold) {
+    if (advance_utilization && motor_utilization > leds->motor_utilization_threshold) {
         rate_limitf(&leds->status_utilization_blend, 1.0f, SB_RATE);
-    } else if (motor_utilization < leds->motor_utilization_threshold - 0.1f) {
+    } else if (
+        advance_utilization && motor_utilization < leds->motor_utilization_threshold - 0.1f
+    ) {
         rate_limitf(&leds->status_utilization_blend, 0.0f, SB_RATE);
     }
 
@@ -570,10 +579,7 @@ static void status_animate(
             strip_set_color(leds, strip, 0x00000000, strip->brightness, blend);
         } else {
             led_strip_animate(
-                leds,
-                &leds->status_strip,
-                &leds->cfg->status_idle,
-                current_time - leds->status_animation_start
+                leds, strip, &leds->cfg->status_idle, current_time - leds->status_animation_start
             );
         }
     }
@@ -869,7 +875,7 @@ void leds_setup(Leds *leds, CfgHwLeds *hw_cfg, const CfgLeds *cfg) {
     uint32_t *led_data = NULL;
     if (leds->front_strip.length + leds->rear_strip.length > LEDS_FRONT_AND_REAR_COUNT_MAX) {
         log_error("Front and rear LED counts exceed maximum.");
-    } else if (hw_cfg->mode & LED_MODE_INTERNAL && led_count > 0) {
+    } else if (led_mode_has_internal(hw_cfg->mode) && led_count > 0) {
         led_data = VESC_IF->malloc(sizeof(uint32_t) * led_count);
         if (!led_data) {
             log_error("Failed to init LED data, out of memory.");
@@ -942,144 +948,7 @@ void leds_set_headlights_enabled(Leds *leds, bool value) {
     leds->runtime_status_overriden.headlights_enabled = true;
 }
 
-void leds_update(
-    Leds *leds, const State *state, const MotorData *motor, FootpadSensorState fs_state
-) {
-    if (!leds->led_data) {
-        return;
-    }
-
-    float current_time = VESC_IF->system_time();
-    leds->last_updated = current_time;
-    RunState old_state = leds->state.state;
-    leds->state = *state;
-
-    if (leds->state.state == STATE_STARTUP) {
-        return;
-    }
-
-    if (leds->runtime_status.enabled) {
-        if (leds->on_off_fade == 0.0f) {
-            full_animation_reset(leds, current_time);
-        }
-        rate_limitf(&leds->on_off_fade, 1.0f, BR_RATE);
-    } else {
-        if (leds->on_off_fade == 0.0f) {
-            return;
-        }
-        rate_limitf(&leds->on_off_fade, 0.0f, BR_RATE);
-    }
-
-    leds->pitch = rad2deg(VESC_IF->imu_get_pitch());
-
-    if (fs_state != FS_NONE) {
-        leds->status_idle_time = current_time;
-        leds->status_on_front_idle_time = current_time;
-    }
-
-    if (!leds->board_is_upright && leds->pitch > 60) {
-        leds->board_is_upright = true;
-        leds->status_idle_time = current_time;
-        leds->status_on_front_idle_time = current_time;
-    } else if (leds->board_is_upright && leds->pitch < 50) {
-        leds->board_is_upright = false;
-        leds->status_idle_time = current_time;
-        if (leds->cfg->lights_off_when_lifted) {
-            front_rear_animation_reset(leds, current_time);
-        }
-    }
-
-    bool status_on_front = leds->cfg->status_on_front_when_lifted &&
-        leds->state.state == STATE_READY && leds->board_is_upright;
-
-    if (leds->state.state != old_state) {
-        if (old_state == STATE_STARTUP) {
-            full_animation_reset(leds, current_time);
-            if (leds->board_is_upright) {
-                leds->status_on_front_blend = 1.0f;
-            }
-        } else if (old_state == STATE_DISABLED) {
-            leds->on_off_fade = 0.0f;
-        }
-
-        if (leds->state.state == STATE_RUNNING && leds->headlights_time <= 0.0f) {
-            if (leds->pitch < 0) {
-                leds->dir_trans.split = -1.0f;
-                leds->direction_forward = false;
-            } else {
-                leds->dir_trans.split = 1.0f;
-                leds->direction_forward = true;
-            }
-        } else if (leds->state.state == STATE_DISABLED) {
-            full_animation_reset(leds, current_time);
-            leds->on_off_fade = 0.0f;
-        }
-    }
-
-    // status brightness
-    float status_brightness = leds->cfg->status.brightness_headlights_off;
-    if (leds->runtime_status.headlights_enabled) {
-        status_brightness = leds->cfg->status.brightness_headlights_on;
-    }
-    if (leds->status_idle_blend > 0.0f) {
-        status_brightness = fminf(status_brightness, leds->cfg->status_idle.brightness);
-    }
-    rate_limitf(&leds->status_strip.brightness, status_brightness, BR_RATE);
-
-    // front brightness
-    if (status_on_front) {
-        rate_limitf(&leds->front_strip.brightness, status_brightness, BR_RATE);
-    } else {
-        if (leds->board_is_upright && leds->cfg->lights_off_when_lifted) {
-            rate_limitf(&leds->front_strip.brightness, 0.0f, BR_RATE);
-        } else {
-            rate_limitf(&leds->front_strip.brightness, leds->front_bar->brightness, BR_RATE);
-        }
-    }
-
-    // rear brightness
-    if (leds->board_is_upright && leds->cfg->lights_off_when_lifted) {
-        rate_limitf(&leds->rear_strip.brightness, 0.0f, BR_RATE);
-    } else {
-        rate_limitf(&leds->rear_strip.brightness, leds->rear_bar->brightness, BR_RATE);
-    }
-
-    rate_limitf(&leds->status_on_front_blend, status_on_front ? 1.0f : 0.0f, BR_RATE);
-
-    if (leds->state.state == STATE_DISABLED) {
-        anim_disabled(leds, &leds->front_strip, current_time);
-        anim_disabled(leds, &leds->rear_strip, current_time);
-        anim_disabled(leds, &leds->status_strip, current_time);
-        led_driver_paint(&leds->led_driver);
-        return;
-    }
-
-    // footpad sensor indicator animation
-    if (!leds->cfg->status.show_sensors_while_running && leds->state.state == STATE_RUNNING) {
-        rate_limitf(&leds->left_sensor, 0.0f, FS_RATE);
-        rate_limitf(&leds->right_sensor, 0.0f, FS_RATE);
-    } else {
-        if ((leds->state.state != STATE_RUNNING && fs_state & FS_LEFT) || fs_state == FS_LEFT) {
-            rate_limitf(&leds->left_sensor, 1.0f, FS_RATE);
-            // reset idle blend so that the idle animation doesn't pop back up after a short press
-            if (leds->left_sensor >= 1.0f) {
-                leds->status_idle_blend = 0.0f;
-            }
-        } else {
-            rate_limitf(&leds->left_sensor, 0.0f, FS_RATE);
-        }
-
-        if ((leds->state.state != STATE_RUNNING && fs_state & FS_RIGHT) || fs_state == FS_RIGHT) {
-            rate_limitf(&leds->right_sensor, 1.0f, FS_RATE);
-            // reset idle blend so that the idle animation doesn't pop back up after a short press
-            if (leds->right_sensor >= 1.0f) {
-                leds->status_idle_blend = 0.0f;
-            }
-        } else {
-            rate_limitf(&leds->right_sensor, 0.0f, FS_RATE);
-        }
-    }
-
+static void animate_front_and_rear(Leds *leds, float current_time) {
     led_strip_animate(
         leds, &leds->front_strip, leds->front_bar, current_time - leds->animation_start
     );
@@ -1215,8 +1084,159 @@ void leds_update(
             reset_led_bars(leds, target_bar(leds, false), target_bar(leds, true), current_time);
         }
     }
+}
 
-    if (leds->status_strip.length > 0) {
+bool leds_update(
+    Leds *leds,
+    const State *state,
+    const MotorData *motor,
+    FootpadSensorState fs_state,
+    uint32_t lcm_pixels[LCM_PIXEL_COUNT]
+) {
+    bool local = leds->led_data != NULL;
+    bool local_status = local && leds->status_strip.length > 0;
+    bool stream = lcm_pixels && leds->runtime_status.enabled && state->state != STATE_DISABLED;
+    if (!local && !stream) {
+        return false;
+    }
+
+    float current_time = VESC_IF->system_time();
+    leds->last_updated = current_time;
+    RunState old_state = leds->state.state;
+    leds->state = *state;
+
+    if (leds->state.state == STATE_STARTUP) {
+        return false;
+    }
+
+    if (leds->runtime_status.enabled) {
+        if (leds->on_off_fade == 0.0f) {
+            full_animation_reset(leds, current_time);
+        }
+        rate_limitf(&leds->on_off_fade, 1.0f, BR_RATE);
+    } else {
+        if (leds->on_off_fade == 0.0f) {
+            return false;
+        }
+        rate_limitf(&leds->on_off_fade, 0.0f, BR_RATE);
+    }
+
+    leds->pitch = rad2deg(VESC_IF->imu_get_pitch());
+
+    if (fs_state != FS_NONE) {
+        leds->status_idle_time = current_time;
+        leds->status_on_front_idle_time = current_time;
+    }
+
+    if (!leds->board_is_upright && leds->pitch > 60) {
+        leds->board_is_upright = true;
+        leds->status_idle_time = current_time;
+        leds->status_on_front_idle_time = current_time;
+    } else if (leds->board_is_upright && leds->pitch < 50) {
+        leds->board_is_upright = false;
+        leds->status_idle_time = current_time;
+        if (leds->cfg->lights_off_when_lifted) {
+            front_rear_animation_reset(leds, current_time);
+        }
+    }
+
+    bool status_on_front = leds->cfg->status_on_front_when_lifted &&
+        leds->state.state == STATE_READY && leds->board_is_upright;
+
+    if (leds->state.state != old_state) {
+        if (old_state == STATE_STARTUP) {
+            full_animation_reset(leds, current_time);
+            if (leds->board_is_upright) {
+                leds->status_on_front_blend = 1.0f;
+            }
+        } else if (old_state == STATE_DISABLED) {
+            leds->on_off_fade = 0.0f;
+        }
+
+        if (leds->state.state == STATE_RUNNING && leds->headlights_time <= 0.0f) {
+            if (leds->pitch < 0) {
+                leds->dir_trans.split = -1.0f;
+                leds->direction_forward = false;
+            } else {
+                leds->dir_trans.split = 1.0f;
+                leds->direction_forward = true;
+            }
+        } else if (leds->state.state == STATE_DISABLED) {
+            full_animation_reset(leds, current_time);
+            leds->on_off_fade = 0.0f;
+        }
+    }
+
+    // status brightness
+    float status_brightness = leds->cfg->status.brightness_headlights_off;
+    if (leds->runtime_status.headlights_enabled) {
+        status_brightness = leds->cfg->status.brightness_headlights_on;
+    }
+    float active_status_brightness = status_brightness;
+    if (local_status && leds->status_idle_blend > 0.0f) {
+        status_brightness = fminf(status_brightness, leds->cfg->status_idle.brightness);
+    }
+    rate_limitf(&leds->status_strip.brightness, status_brightness, BR_RATE);
+
+    // front brightness
+    if (status_on_front) {
+        rate_limitf(&leds->front_strip.brightness, status_brightness, BR_RATE);
+    } else {
+        if (leds->board_is_upright && leds->cfg->lights_off_when_lifted) {
+            rate_limitf(&leds->front_strip.brightness, 0.0f, BR_RATE);
+        } else {
+            rate_limitf(&leds->front_strip.brightness, leds->front_bar->brightness, BR_RATE);
+        }
+    }
+
+    // rear brightness
+    if (leds->board_is_upright && leds->cfg->lights_off_when_lifted) {
+        rate_limitf(&leds->rear_strip.brightness, 0.0f, BR_RATE);
+    } else {
+        rate_limitf(&leds->rear_strip.brightness, leds->rear_bar->brightness, BR_RATE);
+    }
+
+    rate_limitf(&leds->status_on_front_blend, status_on_front ? 1.0f : 0.0f, BR_RATE);
+
+    if (leds->state.state == STATE_DISABLED) {
+        anim_disabled(leds, &leds->front_strip, current_time);
+        anim_disabled(leds, &leds->rear_strip, current_time);
+        anim_disabled(leds, &leds->status_strip, current_time);
+        led_driver_paint(&leds->led_driver);
+        return false;
+    }
+
+    // footpad sensor indicator animation
+    if (!leds->cfg->status.show_sensors_while_running && leds->state.state == STATE_RUNNING) {
+        rate_limitf(&leds->left_sensor, 0.0f, FS_RATE);
+        rate_limitf(&leds->right_sensor, 0.0f, FS_RATE);
+    } else {
+        if ((leds->state.state != STATE_RUNNING && fs_state & FS_LEFT) || fs_state == FS_LEFT) {
+            rate_limitf(&leds->left_sensor, 1.0f, FS_RATE);
+            // reset idle blend so that the idle animation doesn't pop back up after a short press
+            if (leds->left_sensor >= 1.0f) {
+                leds->status_idle_blend = 0.0f;
+            }
+        } else {
+            rate_limitf(&leds->left_sensor, 0.0f, FS_RATE);
+        }
+
+        if ((leds->state.state != STATE_RUNNING && fs_state & FS_RIGHT) || fs_state == FS_RIGHT) {
+            rate_limitf(&leds->right_sensor, 1.0f, FS_RATE);
+            // reset idle blend so that the idle animation doesn't pop back up after a short press
+            if (leds->right_sensor >= 1.0f) {
+                leds->status_idle_blend = 0.0f;
+            }
+        } else {
+            rate_limitf(&leds->right_sensor, 0.0f, FS_RATE);
+        }
+    }
+
+    if (local) {
+        animate_front_and_rear(leds, current_time);
+    }
+
+    if (local_status || stream) {
         float idle_timeout = leds->cfg->status.idle_timeout;
         if (idle_timeout > 0.0f && current_time - leds->status_idle_time > idle_timeout) {
             if (leds->status_idle_blend == 0.0f) {
@@ -1227,13 +1247,16 @@ void leds_update(
             rate_limitf(&leds->status_idle_blend, 0.0f, BR_RATE);
         }
 
-        status_animate(
-            leds, &leds->status_strip, motor, current_time, 1.0f, leds->status_idle_blend
-        );
+        if (local_status) {
+            status_animate(
+                leds, &leds->status_strip, motor, current_time, 1.0f, leds->status_idle_blend, true
+            );
+        }
     }
 
-    if (leds->cfg->status_on_front_when_lifted && leds->status_on_front_blend > 0.0f &&
-        leds->front_strip.length > 0) {
+    bool front_status = local && leds->cfg->status_on_front_when_lifted &&
+        leds->status_on_front_blend > 0.0f && leds->front_strip.length > 0;
+    if (front_status) {
         if (leds->cfg->lights_off_when_lifted &&
             current_time - leds->status_on_front_idle_time > 3.0f) {
             rate_limitf(&leds->status_on_front_idle_blend, 1.0f, BR_RATE);
@@ -1247,18 +1270,41 @@ void leds_update(
             motor,
             current_time,
             leds->status_on_front_blend,
-            leds->status_on_front_idle_blend
+            leds->status_on_front_idle_blend,
+            true
         );
     }
 
-    led_driver_paint(&leds->led_driver);
+    if (stream) {
+        LedStrip lcm_strip = {
+            .data = lcm_pixels,
+            .length = LCM_PIXEL_COUNT,
+            .brightness = 1.0f,
+            .bypass_master_fade = true,
+        };
+        // The LCM applies active status brightness. Keep the relative idle cap.
+        if (leds->status_idle_blend > 0.0f && active_status_brightness > 0.0f) {
+            lcm_strip.brightness =
+                fminf(1.0f, leds->cfg->status_idle.brightness / active_status_brightness);
+        }
+        status_animate(
+            leds,
+            &lcm_strip,
+            motor,
+            current_time,
+            1.0f,
+            leds->status_idle_blend,
+            !local_status && !front_status
+        );
+    }
+
+    if (local) {
+        led_driver_paint(&leds->led_driver);
+    }
+    return stream;
 }
 
 void leds_status_confirm(Leds *leds) {
-    if (!leds->led_data) {
-        return;
-    }
-
     float current_time = VESC_IF->system_time();
     if (current_time - leds->confirm_animation_start > CONFIRM_ANIMATION_DURATION) {
         leds->confirm_animation_start = current_time;

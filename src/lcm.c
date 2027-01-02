@@ -23,15 +23,60 @@
 #include "lib/utils.h"
 
 #include <math.h>
+#include <string.h>
 
 void lcm_init(LcmData *lcm, CfgHwLeds *hw_cfg) {
-    lcm->enabled = hw_cfg->mode & LED_MODE_EXTERNAL;
+    lcm->enabled = led_mode_has_external(hw_cfg->mode);
     lcm->brightness = 0;
     lcm->brightness_idle = 0;
     lcm->status_brightness = 0;
     lcm->name[0] = '\0';
     lcm->payload_size = 0;
     lcm->lights_off_when_lifted = true;
+
+    lcm->pixels_supported = false;
+    lcm->pixels_valid = false;
+    memcpy(lcm->pixels_relay, "RGB\x01\x00", 5);
+    lcm->pixels_mutex = NULL;
+    if (led_mode_streams_lcm_rgb(hw_cfg->mode) && VESC_IF->mutex_create && VESC_IF->mutex_lock &&
+        VESC_IF->mutex_unlock) {
+        lcm->pixels_mutex = VESC_IF->mutex_create();
+    }
+}
+
+void lcm_destroy(LcmData *lcm) {
+    if (lcm->pixels_mutex) {
+        VESC_IF->free(lcm->pixels_mutex);
+        lcm->pixels_mutex = NULL;
+    }
+}
+
+bool lcm_pixels_requested(const LcmData *lcm) {
+    if (!lcm->pixels_mutex) {
+        return false;
+    }
+    VESC_IF->mutex_lock(lcm->pixels_mutex);
+    bool requested = lcm->pixels_supported;
+    VESC_IF->mutex_unlock(lcm->pixels_mutex);
+    return requested;
+}
+
+void lcm_publish_pixels(LcmData *lcm, const uint32_t pixels[LCM_PIXEL_COUNT]) {
+    if (!lcm->pixels_mutex) {
+        return;
+    }
+    VESC_IF->mutex_lock(lcm->pixels_mutex);
+    lcm->pixels_valid = pixels && lcm->pixels_supported;
+    if (lcm->pixels_valid) {
+        ++lcm->pixels_relay[4];
+        for (size_t i = 0; i < LCM_PIXEL_COUNT; ++i) {
+            uint32_t color = pixels[i];
+            lcm->pixels_relay[5 + 3 * i] = color >> 16;
+            lcm->pixels_relay[6 + 3 * i] = color >> 8;
+            lcm->pixels_relay[7 + 3 * i] = color;
+        }
+    }
+    VESC_IF->mutex_unlock(lcm->pixels_mutex);
 }
 
 void lcm_configure(LcmData *lcm, const Leds *leds) {
@@ -71,6 +116,18 @@ void lcm_poll_request(LcmData *lcm, uint8_t *buffer, size_t len) {
             lcm->name[i] = buffer[i];
         }
         lcm->name[name_len] = '\0';
+
+        static const char rgb1_name[] = "FWLCM_0_1_0+RGB1";
+        if (lcm->pixels_mutex) {
+            bool supported =
+                len == sizeof(rgb1_name) && memcmp(buffer, rgb1_name, sizeof(rgb1_name)) == 0;
+            VESC_IF->mutex_lock(lcm->pixels_mutex);
+            if (!supported) {
+                lcm->pixels_valid = false;
+            }
+            lcm->pixels_supported = supported;
+            VESC_IF->mutex_unlock(lcm->pixels_mutex);
+        }
     }
 }
 
@@ -114,11 +171,25 @@ void lcm_poll_response(
         buffer[ind++] = lcm->brightness_idle;
         buffer[ind++] = lcm->status_brightness;
 
-        // Relay any generic byte pairs set by cmd_light_ctrl
-        for (uint8_t i = 0; i < lcm->payload_size; ++i) {
-            buffer[ind++] = lcm->payload[i];
+        // One-shot messages take the entire relay field ahead of a pixel frame.
+        if (lcm->payload_size) {
+            memcpy(buffer + ind, lcm->payload, lcm->payload_size);
+            ind += lcm->payload_size;
+            lcm->payload_size = 0;
+        } else if (
+            lcm->pixels_mutex && lcm->status_brightness > 0 && state->state != STATE_STARTUP &&
+            state->state != STATE_DISABLED
+        ) {
+            _Static_assert(
+                LCM_PIXEL_RELAY_LENGTH <= MAX_LCM_PAYLOAD_LENGTH, "Pixel relay too long"
+            );
+            VESC_IF->mutex_lock(lcm->pixels_mutex);
+            if (lcm->pixels_valid) {
+                memcpy(buffer + ind, lcm->pixels_relay, LCM_PIXEL_RELAY_LENGTH);
+                ind += LCM_PIXEL_RELAY_LENGTH;
+            }
+            VESC_IF->mutex_unlock(lcm->pixels_mutex);
         }
-        lcm->payload_size = 0;  // Message has been processed, clear it
     }
 
     SEND_APP_DATA(buffer, bufsize, ind);

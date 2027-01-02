@@ -24,6 +24,7 @@ void led_strip_init(LedStrip *strip) {
     strip->length = 0;
     strip->color_order = LED_COLOR_GRB;
     strip->reverse = false;
+    strip->bypass_master_fade = false;
 }
 
 void led_strip_configure(LedStrip *strip, const CfgLedStrip *cfg) {
