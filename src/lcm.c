@@ -26,7 +26,7 @@
 #include <string.h>
 
 void lcm_init(LcmData *lcm, CfgHwLeds *hw_cfg) {
-    lcm->enabled = hw_cfg->mode & LED_MODE_EXTERNAL;
+    lcm->enabled = led_mode_has_external(hw_cfg->mode);
     lcm->brightness = 0;
     lcm->brightness_idle = 0;
     lcm->status_brightness = 0;
@@ -38,7 +38,8 @@ void lcm_init(LcmData *lcm, CfgHwLeds *hw_cfg) {
     lcm->pixels_valid = false;
     memcpy(lcm->pixels_relay, "RGB\x01\x00", 5);
     lcm->pixels_mutex = NULL;
-    if (lcm->enabled && VESC_IF->mutex_create && VESC_IF->mutex_lock && VESC_IF->mutex_unlock) {
+    if (led_mode_streams_lcm_rgb(hw_cfg->mode) && VESC_IF->mutex_create && VESC_IF->mutex_lock &&
+        VESC_IF->mutex_unlock) {
         lcm->pixels_mutex = VESC_IF->mutex_create();
     }
 }

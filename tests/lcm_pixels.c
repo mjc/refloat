@@ -135,7 +135,7 @@ static void expect_frame(unsigned char sequence, const uint8_t colors[30]) {
 }
 
 static void test_render_and_poll(void) {
-    CfgHwLeds hw = {.mode = LED_MODE_EXTERNAL};
+    CfgHwLeds hw = {.mode = LED_MODE_EXTERNAL_STATUS_RGB};
     CfgLeds cfg = {
         .on = true,
         .lights_off_when_lifted = true,
@@ -236,7 +236,7 @@ static void test_render_and_poll(void) {
 }
 
 static void test_identity_and_wire_vector(void) {
-    CfgHwLeds hw = {.mode = LED_MODE_EXTERNAL};
+    CfgHwLeds hw = {.mode = LED_MODE_EXTERNAL_STATUS_RGB};
     LcmData lcm;
     lcm_init(&lcm, &hw);
     lcm.status_brightness = 100;
@@ -278,6 +278,17 @@ static void test_identity_and_wire_vector(void) {
     assert(reply_len == TELEMETRY_LENGTH);  // A new receiver cannot read the old frame.
     lcm_destroy(&lcm);
 
+    hw.mode = LED_MODE_EXTERNAL;
+    lcm_init(&lcm, &hw);
+    lcm.status_brightness = 100;
+    lcm_poll_request(&lcm, rgb1_name, sizeof(rgb1_name));
+    assert(lcm.enabled);
+    assert(strcmp(lcm.name, "FWLCM_0_1_0+RGB1") == 0);
+    assert(!lcm_pixels_requested(&lcm));
+    poll(&lcm, &state, &motor);
+    assert(reply_len == TELEMETRY_LENGTH);
+    lcm_destroy(&lcm);
+
     hw.mode = LED_MODE_INTERNAL;
     lcm_init(&lcm, &hw);
     lcm_poll_request(&lcm, rgb1_name, sizeof(rgb1_name));
@@ -285,6 +296,18 @@ static void test_identity_and_wire_vector(void) {
     poll(&lcm, &state, &motor);
     assert(reply_len == 2 && reply[0] == 101 && reply[1] == 24);
     lcm_destroy(&lcm);
+
+    assert(!led_mode_has_internal(LED_MODE_OFF) && !led_mode_has_external(LED_MODE_OFF) &&
+           !led_mode_streams_lcm_rgb(LED_MODE_OFF));
+    assert(led_mode_has_internal(LED_MODE_INTERNAL) && !led_mode_has_external(LED_MODE_INTERNAL) &&
+           !led_mode_streams_lcm_rgb(LED_MODE_INTERNAL));
+    assert(!led_mode_has_internal(LED_MODE_EXTERNAL) && led_mode_has_external(LED_MODE_EXTERNAL) &&
+           !led_mode_streams_lcm_rgb(LED_MODE_EXTERNAL));
+    assert(led_mode_has_internal(LED_MODE_BOTH) && led_mode_has_external(LED_MODE_BOTH) &&
+           !led_mode_streams_lcm_rgb(LED_MODE_BOTH));
+    assert(!led_mode_has_internal(LED_MODE_EXTERNAL_STATUS_RGB) &&
+           led_mode_has_external(LED_MODE_EXTERNAL_STATUS_RGB) &&
+           led_mode_streams_lcm_rgb(LED_MODE_EXTERNAL_STATUS_RGB));
 }
 
 static void test_local_and_lcm_strips(void) {
@@ -303,7 +326,9 @@ static void test_local_and_lcm_strips(void) {
     LcmData lcm;
     lcm_init(&lcm, &hw);
     lcm_configure(&lcm, &leds);
-    advertise(&lcm);
+    lcm_poll_request(&lcm, rgb1_name, sizeof(rgb1_name));
+    assert(lcm.enabled);
+    assert(!lcm_pixels_requested(&lcm));
 
     State state;
     state_init(&state);
@@ -316,6 +341,34 @@ static void test_local_and_lcm_strips(void) {
     assert(leds.status_strip.data[3] == 0x00242424);  // 144 at 25%, at the reversed end.
     assert(leds.status_strip.data[0] == 0);
     poll(&lcm, &state, &motor);
+    assert(reply_len == TELEMETRY_LENGTH);
+
+    now += 1.0f;
+    for (int i = 0; i < 11; ++i) {
+        render(&lcm, &leds, &state, &motor);
+    }
+    assert(leds.status_strip.data[0] == 0x40000000);  // Local strip uses its white channel.
+    poll(&lcm, &state, &motor);
+    assert(reply_len == TELEMETRY_LENGTH);
+
+    leds_destroy(&leds);
+    lcm_destroy(&lcm);
+
+    // External (Status RGB) renders idle white as full RGB without local paints.
+    paints = 0;
+    now = 10.0f;
+    hw.mode = LED_MODE_EXTERNAL_STATUS_RGB;
+    leds_init(&leds);
+    leds_setup(&leds, &hw, &cfg);
+    assert(!leds.led_data);
+    lcm_init(&lcm, &hw);
+    lcm_configure(&lcm, &leds);
+    advertise(&lcm);
+    for (int i = 0; i < 11; ++i) {
+        render(&lcm, &leds, &state, &motor);
+    }
+    assert(paints == 0);
+    poll(&lcm, &state, &motor);
     assert(reply[TELEMETRY_LENGTH + 5] == 144);
     assert(reply[TELEMETRY_LENGTH + 34] == 0);
 
@@ -323,7 +376,6 @@ static void test_local_and_lcm_strips(void) {
     for (int i = 0; i < 11; ++i) {
         render(&lcm, &leds, &state, &motor);
     }
-    assert(leds.status_strip.data[0] == 0x40000000);  // Local strip uses its white channel.
     poll(&lcm, &state, &motor);
     uint8_t rgb_white[30];
     memset(rgb_white, 255, sizeof(rgb_white));

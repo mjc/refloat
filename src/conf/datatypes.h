@@ -38,7 +38,21 @@ typedef enum {
     LED_MODE_INTERNAL = 0x1,
     LED_MODE_EXTERNAL = 0x2,
     LED_MODE_BOTH = 0x3,
+    LED_MODE_EXTERNAL_STATUS_RGB = 0x4,
 } LedMode;
+
+static inline bool led_mode_has_internal(LedMode mode) {
+    return mode == LED_MODE_INTERNAL || mode == LED_MODE_BOTH;
+}
+
+static inline bool led_mode_has_external(LedMode mode) {
+    return mode == LED_MODE_EXTERNAL || mode == LED_MODE_BOTH ||
+        mode == LED_MODE_EXTERNAL_STATUS_RGB;
+}
+
+static inline bool led_mode_streams_lcm_rgb(LedMode mode) {
+    return mode == LED_MODE_EXTERNAL_STATUS_RGB;
+}
 
 typedef enum {
     LED_PIN_B6 = 0,
