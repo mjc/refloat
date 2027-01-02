@@ -109,11 +109,16 @@ void motor_control_apply(MotorControl *mc, float abs_erpm, RunState state, const
             return;
         }
 
-        if (mc->parking_brake_active && abs_erpm < 2000) {
-            // Duty Cycle mode has better holding power (phase-shorting on 6.05)
+        bool handbrake_available = VESC_IF->mc_set_handbrake != NULL;
+        if (mc->parking_brake_active && handbrake_available &&
+            state == STATE_READY && abs_erpm <= ERPM_MOVING_THRESHOLD) {
+            // Handbrake applies a fixed current vector, so use it at standstill.
+            float current = mc->brake_current;
+            VESC_IF->mc_set_handbrake(isfinite(current) && current > 0.0f ? current : 0.0f);
+        } else if (mc->parking_brake_active && !handbrake_available && abs_erpm < 2000) {
+            // Retain zero-duty braking when the firmware has no handbrake callback.
             VESC_IF->mc_set_duty(0);
         } else {
-            // Use brake current over certain ERPM to avoid MOSFET overcurrent
             VESC_IF->mc_set_brake_current(mc->brake_current);
         }
     }
